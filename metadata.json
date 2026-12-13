@@ -1,0 +1,6 @@
+{
+  "name": "GOLD AI PRO",
+  "description": "Institutional trading terminal and Smart Money Concepts AI market analysis platform for Gold, Silver, Forex, and Bitcoin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

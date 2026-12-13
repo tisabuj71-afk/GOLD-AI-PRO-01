@@ -1,0 +1,297 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 4 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidLevelStatus(val) {
+      return val in ['PENDING', 'HIT', 'NOT_REACHED', 'INVALIDATED', 'UNKNOWN'];
+    }
+
+    function isValidCurrentStatus(val) {
+      return val in [
+        'PENDING_ENTRY',
+        'ACTIVE_MONITORING',
+        'TP1_HIT',
+        'TP2_HIT',
+        'TP3_HIT',
+        'SL_HIT',
+        'TP1_THEN_SL',
+        'TP2_THEN_SL',
+        'INVALIDATED',
+        'AMBIGUOUS',
+        'HYPOTHETICAL_WAIT',
+        'NO_LEVELS'
+      ];
+    }
+
+    function isNullableNumber(val) {
+      return val == null || val is number;
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function hasAllJournalKeys(data) {
+      let keys = [
+        'analysisId',
+        'ownerUid',
+        'symbol',
+        'direction',
+        'isHypothetical',
+        'hypotheticalDirection',
+        'timeframe',
+        'analyzedAtUtcMs',
+        'analyzedAtIsoUtc',
+        'timezone',
+        'riyadhDate',
+        'riyadhTime',
+        'marketPriceAtAnalysis',
+        'entryPrice',
+        'entryZoneLow',
+        'entryZoneHigh',
+        'stopLoss',
+        'tp1',
+        'tp2',
+        'tp3',
+        'riskReward',
+        'riskRewardTp1',
+        'riskRewardTp2',
+        'riskRewardTp3',
+        'setupQuality',
+        'buyScore',
+        'sellScore',
+        'reasons',
+        'explanation',
+        'marketStructure',
+        'dataProvider',
+        'snapshotId',
+        'originalStatus',
+        'anchoredCandleTimeSec',
+        'entryStatus',
+        'entryTriggeredAtMs',
+        'entryTriggerPrice',
+        'slStatus',
+        'slHitAtMs',
+        'slHitPrice',
+        'tp1Status',
+        'tp1HitAtMs',
+        'tp1HitPrice',
+        'tp2Status',
+        'tp2HitAtMs',
+        'tp2HitPrice',
+        'tp3Status',
+        'tp3HitAtMs',
+        'tp3HitPrice',
+        'currentStatus',
+        'ambiguousReason',
+        'completed',
+        'events',
+        'lastMonitoredAtMs',
+        'lastEvaluatedCandleTimeSec',
+        'lastEvaluatedTickTimeSec',
+        'createdAt',
+        'updatedAt'
+      ];
+      return data.keys().hasAll(keys) && data.keys().hasOnly(keys);
+    }
+
+    function isValidJournalEntry(data, userId, docId) {
+      return hasAllJournalKeys(data) &&
+        isValidId(data.analysisId) &&
+        data.analysisId == docId &&
+        data.ownerUid is string &&
+        data.ownerUid == userId &&
+        data.ownerUid == request.auth.uid &&
+        data.symbol is string &&
+        data.symbol.size() >= 3 &&
+        data.symbol.size() <= 16 &&
+        data.symbol.matches('^[A-Z0-9_]+$') &&
+        data.direction in ['BUY', 'SELL', 'WAIT'] &&
+        data.isHypothetical is bool &&
+        (data.hypotheticalDirection == null || data.hypotheticalDirection in ['BUY', 'SELL']) &&
+        data.timeframe in ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] &&
+        data.analyzedAtUtcMs is number &&
+        data.analyzedAtUtcMs > 0 &&
+        data.analyzedAtIsoUtc is string &&
+        data.analyzedAtIsoUtc.size() >= 10 &&
+        data.analyzedAtIsoUtc.size() <= 40 &&
+        data.timezone is string &&
+        data.timezone.size() >= 2 &&
+        data.timezone.size() <= 64 &&
+        data.riyadhDate is string &&
+        data.riyadhDate.size() == 10 &&
+        data.riyadhTime is string &&
+        data.riyadhTime.size() == 8 &&
+        data.marketPriceAtAnalysis is number &&
+        data.marketPriceAtAnalysis > 0 &&
+        isNullableNumber(data.entryPrice) &&
+        isNullableNumber(data.entryZoneLow) &&
+        isNullableNumber(data.entryZoneHigh) &&
+        isNullableNumber(data.stopLoss) &&
+        isNullableNumber(data.tp1) &&
+        isNullableNumber(data.tp2) &&
+        isNullableNumber(data.tp3) &&
+        data.riskReward is string &&
+        data.riskReward.size() <= 32 &&
+        isNullableString(data.riskRewardTp1, 32) &&
+        isNullableString(data.riskRewardTp2, 32) &&
+        isNullableString(data.riskRewardTp3, 32) &&
+        data.setupQuality is number &&
+        data.setupQuality >= 0 &&
+        data.setupQuality <= 100 &&
+        isNullableNumber(data.buyScore) &&
+        isNullableNumber(data.sellScore) &&
+        data.reasons is list &&
+        data.reasons.size() <= 15 &&
+        (data.reasons.size() == 0 || (data.reasons[0] is string && data.reasons[0].size() <= 600)) &&
+        data.explanation is string &&
+        data.explanation.size() <= 2400 &&
+        data.marketStructure is string &&
+        data.marketStructure.size() <= 800 &&
+        data.dataProvider is string &&
+        data.dataProvider.size() <= 100 &&
+        data.snapshotId is string &&
+        data.snapshotId.size() <= 160 &&
+        data.originalStatus in ['BUY_CONFIRMED', 'SELL_CONFIRMED', 'WAIT_HYPOTHETICAL', 'WAIT_NO_SETUP'] &&
+        isNullableNumber(data.anchoredCandleTimeSec) &&
+        isValidLevelStatus(data.entryStatus) &&
+        isNullableNumber(data.entryTriggeredAtMs) &&
+        isNullableNumber(data.entryTriggerPrice) &&
+        isValidLevelStatus(data.slStatus) &&
+        isNullableNumber(data.slHitAtMs) &&
+        isNullableNumber(data.slHitPrice) &&
+        isValidLevelStatus(data.tp1Status) &&
+        isNullableNumber(data.tp1HitAtMs) &&
+        isNullableNumber(data.tp1HitPrice) &&
+        isValidLevelStatus(data.tp2Status) &&
+        isNullableNumber(data.tp2HitAtMs) &&
+        isNullableNumber(data.tp2HitPrice) &&
+        isValidLevelStatus(data.tp3Status) &&
+        isNullableNumber(data.tp3HitAtMs) &&
+        isNullableNumber(data.tp3HitPrice) &&
+        isValidCurrentStatus(data.currentStatus) &&
+        isNullableString(data.ambiguousReason, 600) &&
+        data.completed is bool &&
+        data.events is list &&
+        data.events.size() >= 1 &&
+        data.events.size() <= 25 &&
+        data.events[0] is map &&
+        data.lastMonitoredAtMs is number &&
+        isNullableNumber(data.lastEvaluatedCandleTimeSec) &&
+        isNullableNumber(data.lastEvaluatedTickTimeSec) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function immutableSnapshotUnchanged() {
+      return incoming().analysisId == existing().analysisId &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().symbol == existing().symbol &&
+        incoming().direction == existing().direction &&
+        incoming().isHypothetical == existing().isHypothetical &&
+        incoming().hypotheticalDirection == existing().hypotheticalDirection &&
+        incoming().timeframe == existing().timeframe &&
+        incoming().analyzedAtUtcMs == existing().analyzedAtUtcMs &&
+        incoming().analyzedAtIsoUtc == existing().analyzedAtIsoUtc &&
+        incoming().timezone == existing().timezone &&
+        incoming().riyadhDate == existing().riyadhDate &&
+        incoming().riyadhTime == existing().riyadhTime &&
+        incoming().marketPriceAtAnalysis == existing().marketPriceAtAnalysis &&
+        incoming().entryPrice == existing().entryPrice &&
+        incoming().entryZoneLow == existing().entryZoneLow &&
+        incoming().entryZoneHigh == existing().entryZoneHigh &&
+        incoming().stopLoss == existing().stopLoss &&
+        incoming().tp1 == existing().tp1 &&
+        incoming().tp2 == existing().tp2 &&
+        incoming().tp3 == existing().tp3 &&
+        incoming().riskReward == existing().riskReward &&
+        incoming().setupQuality == existing().setupQuality &&
+        incoming().snapshotId == existing().snapshotId &&
+        incoming().originalStatus == existing().originalStatus &&
+        incoming().createdAt == existing().createdAt;
+    }
+
+    function levelSequencePreserved() {
+      return (existing().entryStatus != 'HIT' || (incoming().entryStatus == 'HIT' && incoming().entryTriggeredAtMs == existing().entryTriggeredAtMs && incoming().entryTriggerPrice == existing().entryTriggerPrice)) &&
+        (existing().slStatus != 'HIT' || (incoming().slStatus == 'HIT' && incoming().slHitAtMs == existing().slHitAtMs && incoming().slHitPrice == existing().slHitPrice)) &&
+        (existing().tp1Status != 'HIT' || (incoming().tp1Status == 'HIT' && incoming().tp1HitAtMs == existing().tp1HitAtMs && incoming().tp1HitPrice == existing().tp1HitPrice)) &&
+        (existing().tp2Status != 'HIT' || (incoming().tp2Status == 'HIT' && incoming().tp2HitAtMs == existing().tp2HitAtMs && incoming().tp2HitPrice == existing().tp2HitPrice)) &&
+        (existing().tp3Status != 'HIT' || (incoming().tp3Status == 'HIT' && incoming().tp3HitAtMs == existing().tp3HitAtMs && incoming().tp3HitPrice == existing().tp3HitPrice)) &&
+        incoming().events.size() >= existing().events.size();
+    }
+
+    function isValidMonitoringUpdate() {
+      let mutableKeys = [
+        'entryStatus',
+        'entryTriggeredAtMs',
+        'entryTriggerPrice',
+        'slStatus',
+        'slHitAtMs',
+        'slHitPrice',
+        'tp1Status',
+        'tp1HitAtMs',
+        'tp1HitPrice',
+        'tp2Status',
+        'tp2HitAtMs',
+        'tp2HitPrice',
+        'tp3Status',
+        'tp3HitAtMs',
+        'tp3HitPrice',
+        'currentStatus',
+        'ambiguousReason',
+        'completed',
+        'events',
+        'lastMonitoredAtMs',
+        'lastEvaluatedCandleTimeSec',
+        'lastEvaluatedTickTimeSec',
+        'updatedAt'
+      ];
+      return !existing().completed &&
+        immutableSnapshotUnchanged() &&
+        levelSequencePreserved() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableKeys);
+    }
+
+    match /users/{userId}/journalEntries/{analysisId} {
+      allow get: if isValidId(userId) && isValidId(analysisId) && isOwner(userId) && (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if isOwner(userId) && resource.data.ownerUid == request.auth.uid;
+      allow create: if isValidId(userId) &&
+        isValidId(analysisId) &&
+        isOwner(userId) &&
+        isValidJournalEntry(incoming(), userId, analysisId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidId(analysisId) &&
+        isOwner(userId) &&
+        isValidJournalEntry(incoming(), userId, analysisId) &&
+        isValidMonitoringUpdate() &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

@@ -1,0 +1,272 @@
+{
+  "entities": {
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Permanent immutable-snapshot trading analysis journal record with independent Entry, SL, TP1, TP2, TP3 tracking and verified event timeline.",
+      "type": "object",
+      "properties": {
+        "analysisId": {
+          "type": "string",
+          "description": "Unique analysis record identifier matching ^[a-zA-Z0-9_-]+$",
+          "minLength": 4,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Authenticated Firebase user UID owning this journal entry",
+          "minLength": 4,
+          "maxLength": 128
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Market instrument symbol",
+          "enum": ["XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD"]
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL", "WAIT"]
+        },
+        "isHypothetical": {
+          "type": "boolean"
+        },
+        "hypotheticalDirection": {
+          "type": "string"
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
+        },
+        "analyzedAtUtcMs": {
+          "type": "number"
+        },
+        "analyzedAtIsoUtc": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "riyadhDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "riyadhTime": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "marketPriceAtAnalysis": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "entryZoneLow": {
+          "type": "number"
+        },
+        "entryZoneHigh": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "tp1": {
+          "type": "number"
+        },
+        "tp2": {
+          "type": "number"
+        },
+        "tp3": {
+          "type": "number"
+        },
+        "riskReward": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "riskRewardTp1": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "riskRewardTp2": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "riskRewardTp3": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "setupQuality": {
+          "type": "number"
+        },
+        "buyScore": {
+          "type": "number"
+        },
+        "sellScore": {
+          "type": "number"
+        },
+        "reasons": {
+          "type": "array"
+        },
+        "explanation": {
+          "type": "string",
+          "maxLength": 2400
+        },
+        "marketStructure": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "dataProvider": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "originalStatus": {
+          "type": "string",
+          "enum": ["BUY_CONFIRMED", "SELL_CONFIRMED", "WAIT_HYPOTHETICAL", "WAIT_NO_SETUP"]
+        },
+        "anchoredCandleTimeSec": {
+          "type": "number"
+        },
+        "entryStatus": {
+          "type": "string",
+          "enum": ["PENDING", "HIT", "NOT_REACHED", "INVALIDATED", "UNKNOWN"]
+        },
+        "entryTriggeredAtMs": {
+          "type": "number"
+        },
+        "entryTriggerPrice": {
+          "type": "number"
+        },
+        "slStatus": {
+          "type": "string",
+          "enum": ["PENDING", "HIT", "NOT_REACHED", "INVALIDATED", "UNKNOWN"]
+        },
+        "slHitAtMs": {
+          "type": "number"
+        },
+        "slHitPrice": {
+          "type": "number"
+        },
+        "tp1Status": {
+          "type": "string",
+          "enum": ["PENDING", "HIT", "NOT_REACHED", "INVALIDATED", "UNKNOWN"]
+        },
+        "tp1HitAtMs": {
+          "type": "number"
+        },
+        "tp1HitPrice": {
+          "type": "number"
+        },
+        "tp2Status": {
+          "type": "string",
+          "enum": ["PENDING", "HIT", "NOT_REACHED", "INVALIDATED", "UNKNOWN"]
+        },
+        "tp2HitAtMs": {
+          "type": "number"
+        },
+        "tp2HitPrice": {
+          "type": "number"
+        },
+        "tp3Status": {
+          "type": "string",
+          "enum": ["PENDING", "HIT", "NOT_REACHED", "INVALIDATED", "UNKNOWN"]
+        },
+        "tp3HitAtMs": {
+          "type": "number"
+        },
+        "tp3HitPrice": {
+          "type": "number"
+        },
+        "currentStatus": {
+          "type": "string",
+          "enum": [
+            "PENDING_ENTRY",
+            "ACTIVE_MONITORING",
+            "TP1_HIT",
+            "TP2_HIT",
+            "TP3_HIT",
+            "SL_HIT",
+            "TP1_THEN_SL",
+            "TP2_THEN_SL",
+            "INVALIDATED",
+            "AMBIGUOUS",
+            "HYPOTHETICAL_WAIT",
+            "NO_LEVELS"
+          ]
+        },
+        "ambiguousReason": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "events": {
+          "type": "array"
+        },
+        "lastMonitoredAtMs": {
+          "type": "number"
+        },
+        "lastEvaluatedCandleTimeSec": {
+          "type": "number"
+        },
+        "lastEvaluatedTickTimeSec": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "analysisId",
+        "ownerUid",
+        "symbol",
+        "direction",
+        "isHypothetical",
+        "timeframe",
+        "analyzedAtUtcMs",
+        "analyzedAtIsoUtc",
+        "timezone",
+        "riyadhDate",
+        "riyadhTime",
+        "marketPriceAtAnalysis",
+        "riskReward",
+        "setupQuality",
+        "reasons",
+        "explanation",
+        "marketStructure",
+        "dataProvider",
+        "snapshotId",
+        "originalStatus",
+        "entryStatus",
+        "slStatus",
+        "tp1Status",
+        "tp2Status",
+        "tp3Status",
+        "currentStatus",
+        "completed",
+        "events",
+        "lastMonitoredAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/journalEntries/{analysisId}": {
+      "schema": {
+        "$ref": "#/entities/JournalEntry"
+      },
+      "description": "Permanent user-owned trading analysis journal entries synced across sessions, devices, and redeployments."
+    }
+  }
+}
