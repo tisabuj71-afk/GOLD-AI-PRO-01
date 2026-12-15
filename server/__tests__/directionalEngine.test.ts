@@ -3,10 +3,12 @@ import type { Candle, MultiTimeframeBias } from '../../src/shared/types.ts';
 import { computeIndicators } from '../indicators.ts';
 import { analyzeSmcStructures } from '../smcEngine.ts';
 import {
+  computeDeterministicSnapshotId,
   evaluateDirectionalScenario,
   selectDirectionNeutralSignal,
 } from '../directionalEngine.ts';
-import { mergeTickIntoCandles } from '../twelveData.ts';
+import { evaluateMtfHierarchy } from '../mtfEngine.ts';
+import { mergeTickIntoCandles, type SynchronizedTimeframeSnapshot } from '../twelveData.ts';
 
 function buildBullishTrendCandles(count = 260): Candle[] {
   const startSec = 1_760_000_000 - (1_760_000_000 % 900);
@@ -402,6 +404,198 @@ function runSuite() {
       close: 2999.25,
     });
     assert.equal(series[1].close, 3005.5, `${tf}: locked bar close must not change on new bucket`);
+  }
+
+  // 6. Near S1/R1 anchor priority over extended (>1.8x ATR) OB/FVG (symmetric BUY vs SELL)
+  {
+    const spotPrice = bullCandles[bullCandles.length - 1].close;
+    const atr = bullInd.atr14 ?? 2.5;
+    const customBullSmc = {
+      ...bullSmc,
+      fairValueGaps: [
+        {
+          id: 'far-fvg-bull',
+          type: 'FVG_BULL' as const,
+          label: 'FVG+',
+          bottom: spotPrice - atr * 4.2,
+          top: spotPrice - atr * 3.8,
+          startTime: bullCandles[bullCandles.length - 20].time,
+          mitigated: false,
+        },
+      ],
+      orderBlocks: [],
+      supportResistance: [
+        {
+          id: 'near-sup-1',
+          type: 'SUPPORT' as const,
+          price: Number((spotPrice - atr * 0.7).toFixed(2)),
+          label: 'S1',
+        },
+      ],
+    };
+
+    const nearAnchorBuy = evaluateDirectionalScenario({
+      direction: 'BUY',
+      candles: bullCandles,
+      indicators: bullInd,
+      smc: customBullSmc,
+      multiTimeframe: bullMtf,
+      decimals: 2,
+      dataFreshness: 'LIVE',
+    });
+    assert.ok(
+      nearAnchorBuy.entryDistanceAtr <= 1.8,
+      `Expected nearby S1 support (<=1.8x ATR) instead of 4x ATR FVG, got ${nearAnchorBuy.entryDistanceAtr}x ATR (${nearAnchorBuy.anchorLabel})`,
+    );
+    assert.ok(nearAnchorBuy.anchorLabel.includes('S1'), `Expected S1 anchor, got ${nearAnchorBuy.anchorLabel}`);
+
+    // Exact mirrored SELL case
+    const bearSpot = bearCandles[bearCandles.length - 1].close;
+    const bearAtr = bearInd.atr14 ?? 2.5;
+    const customBearSmc = {
+      ...bearSmc,
+      fairValueGaps: [
+        {
+          id: 'far-fvg-bear',
+          type: 'FVG_BEAR' as const,
+          label: 'FVG-',
+          bottom: bearSpot + bearAtr * 3.8,
+          top: bearSpot + bearAtr * 4.2,
+          startTime: bearCandles[bearCandles.length - 20].time,
+          mitigated: false,
+        },
+      ],
+      orderBlocks: [],
+      supportResistance: [
+        {
+          id: 'near-res-1',
+          type: 'RESISTANCE' as const,
+          price: Number((bearSpot + bearAtr * 0.7).toFixed(2)),
+          label: 'R1',
+        },
+      ],
+    };
+    const nearAnchorSell = evaluateDirectionalScenario({
+      direction: 'SELL',
+      candles: bearCandles,
+      indicators: bearInd,
+      smc: customBearSmc,
+      multiTimeframe: bearMtf,
+      decimals: 2,
+      dataFreshness: 'LIVE',
+    });
+    assert.ok(
+      nearAnchorSell.entryDistanceAtr <= 1.8,
+      `Expected nearby R1 resistance (<=1.8x ATR) instead of 4x ATR FVG, got ${nearAnchorSell.entryDistanceAtr}x ATR (${nearAnchorSell.anchorLabel})`,
+    );
+    assert.ok(nearAnchorSell.anchorLabel.includes('R1'), `Expected R1 anchor, got ${nearAnchorSell.anchorLabel}`);
+  }
+
+  // 7. SignalDiagnostics accuracy across BUY, SELL, and WAIT (including >64 score capped to 64/100)
+  {
+    assert.equal(bullDecision.diagnostics.buyScore, bullCaseBuy.score);
+    assert.equal(bullDecision.diagnostics.sellScore, bullCaseSell.score);
+    assert.equal(bullDecision.diagnostics.setupQualityCapped, false);
+    assert.equal(bullDecision.diagnostics.conditionsFailed.length, 0);
+    assert.ok(bullDecision.diagnostics.conditionsPassed.length >= 9);
+    assert.equal(bullDecision.diagnostics.exactWaitReason, null);
+
+    assert.equal(bearDecision.diagnostics.sellScore, bullDecision.diagnostics.buyScore);
+    assert.equal(bearDecision.diagnostics.buyScore, bullDecision.diagnostics.sellScore);
+    assert.equal(bearDecision.diagnostics.setupQualityCapped, false);
+    assert.equal(bearDecision.diagnostics.conditionsFailed.length, 0);
+    assert.equal(bearDecision.diagnostics.exactWaitReason, null);
+
+    assert.equal(highScoreUnconfirmed.diagnostics.setupQuality, 64);
+    assert.equal(highScoreUnconfirmed.diagnostics.leadingRawScore, 78);
+    assert.equal(highScoreUnconfirmed.diagnostics.setupQualityCapped, true);
+    assert.ok(
+      highScoreUnconfirmed.diagnostics.exactWaitReason?.includes('64/100'),
+      `Expected exactWaitReason to explain 64/100 cap on WAIT, got: ${highScoreUnconfirmed.diagnostics.exactWaitReason}`,
+    );
+  }
+
+  // 8. Immutable Snapshot Determinism & Independent Re-Evaluation on New Snapshot
+  {
+    const snapTs1 = bullCandles[bullCandles.length - 1].time * 1000 + 10_000;
+    const makeSnaps = (arr: Candle[], ts: number) => {
+      const m = new Map<
+        'D1' | 'H4' | 'H1' | 'M30' | 'M15' | 'M5' | 'M1',
+        SynchronizedTimeframeSnapshot
+      >();
+      const tfs: Array<'D1' | 'H4' | 'H1' | 'M30' | 'M15' | 'M5' | 'M1'> = [
+        'D1',
+        'H4',
+        'H1',
+        'M30',
+        'M15',
+        'M5',
+        'M1',
+      ];
+      for (const tf of tfs) {
+        m.set(tf, {
+          timeframe: tf,
+          available: true,
+          candles: arr,
+          freshness: 'LIVE',
+          fetchedAt: ts,
+          providerTimestamp: arr[arr.length - 1].time * 1000,
+        });
+      }
+      return m;
+    };
+
+    const snaps1 = makeSnaps(bullCandles, snapTs1);
+    const rep1 = evaluateMtfHierarchy({
+      symbol: 'XAUUSD',
+      analyzedTimeframe: 'M15',
+      snapshotTimestamp: snapTs1,
+      analyzedPrice: bullCandles[bullCandles.length - 1].close,
+      decimals: 2,
+      snapshots: snaps1,
+    });
+    const id1a = computeDeterministicSnapshotId({
+      symbol: 'XAUUSD',
+      timeframe: 'M15',
+      snapshotTimestamp: snapTs1,
+      analyzedPrice: bullCandles[bullCandles.length - 1].close,
+      mtfReport: rep1,
+    });
+    const id1b = computeDeterministicSnapshotId({
+      symbol: 'XAUUSD',
+      timeframe: 'M15',
+      snapshotTimestamp: snapTs1,
+      analyzedPrice: bullCandles[bullCandles.length - 1].close,
+      mtfReport: rep1,
+    });
+    assert.equal(id1a, id1b, 'Identical snapshot inputs must yield identical deterministic snapshotId');
+
+    // New snapshot (different timestamp/price) must produce distinct snapshotId and independent evaluation
+    const nextCandles = [
+      ...bullCandles.slice(0, -1),
+      {
+        ...bullCandles[bullCandles.length - 1],
+        close: bullCandles[bullCandles.length - 1].close + 3.5,
+        high: bullCandles[bullCandles.length - 1].high + 3.5,
+      },
+    ];
+    const snapTs2 = snapTs1 + 15_000;
+    const rep2 = evaluateMtfHierarchy({
+      symbol: 'XAUUSD',
+      analyzedTimeframe: 'M15',
+      snapshotTimestamp: snapTs2,
+      analyzedPrice: nextCandles[nextCandles.length - 1].close,
+      decimals: 2,
+      snapshots: makeSnaps(nextCandles, snapTs2),
+    });
+    const id2 = computeDeterministicSnapshotId({
+      symbol: 'XAUUSD',
+      timeframe: 'M15',
+      snapshotTimestamp: snapTs2,
+      analyzedPrice: nextCandles[nextCandles.length - 1].close,
+      mtfReport: rep2,
+    });
+    assert.notEqual(id2, id1a, 'New snapshot must generate a new snapshotId');
   }
 
   console.log('ALL DIRECTION-NEUTRAL & CANDLE-STREAM TESTS PASSED!');

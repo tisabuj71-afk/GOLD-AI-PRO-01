@@ -10,6 +10,7 @@ import type {
 import {
   DEFAULT_JOURNAL_FILTERS,
   buildJournalCreateFields,
+  buildJournalMonitoringUpdateFields,
   computeJournalStats,
   computeSymbolStats,
   createJournalRecordFromAnalysis,
@@ -18,6 +19,7 @@ import {
   exportJournalToCsv,
   filterJournalRecords,
   formatRiyadhDateAndTime,
+  mergeJournalRecordProgress,
   parseAndValidateJournalBackup,
   serializeJournalBackup,
 } from '../../src/lib/journalEngine.ts';
@@ -603,8 +605,8 @@ async function runSuite() {
   {
     const root = process.cwd();
     const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf-8');
-    const keysMatch = rules.match(/let keys = \[([\s\S]*?)\];/);
-    assert.ok(keysMatch, 'firestore.rules must declare hasAllJournalKeys list');
+    const keysMatch = rules.match(/function allJournalKeys\(\)\s*\{\s*return \[([\s\S]*?)\];/);
+    assert.ok(keysMatch, 'firestore.rules must declare allJournalKeys list');
     const ruleKeys = Array.from(keysMatch![1].matchAll(/'([^']+)'/g)).map((m) => m[1]);
 
     const btcSignal = makeSignal({
@@ -655,6 +657,95 @@ async function runSuite() {
     assert.ok(Array.isArray(payload.events) && (payload.events as unknown[]).length >= 1);
     assert.equal(String(payload.riyadhDate).length, 10);
     assert.equal(String(payload.riyadhTime).length, 8);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test 15: Monitoring update mutableKeys contract & monotonic concurrency merge
+  // ---------------------------------------------------------------------------
+  {
+    const root = process.cwd();
+    const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf-8');
+    const mutableMatch = rules.match(/affectedKeys\(\)\.hasOnly\(\[([\s\S]*?)\]\)/);
+    assert.ok(mutableMatch, 'firestore.rules must declare affectedKeys().hasOnly([...]) list');
+    const mutableKeys = Array.from(mutableMatch![1].matchAll(/'([^']+)'/g)).map((m) => m[1]);
+
+    const hypSell = createJournalRecordFromAnalysis(
+      makeSignal({
+        id: 'BTCUSD-M15-1797183690102-hqzzcn',
+        symbol: 'BTCUSD',
+        timeframe: 'M15',
+        direction: 'WAIT',
+        hypotheticalDirection: 'SELL',
+        setupAvailable: true,
+        analyzedAtUtcMs: 1797183690102,
+        spot: 47720,
+        entry: 47872.98,
+        sl: 47974.17,
+        tp1: 47594.96,
+        tp2: 47534.24,
+        tp3: 47453.29,
+      }),
+      'z4BX1BER7TSlkPf9HX3U3OaGQu73',
+    );
+    assert.equal(hypSell.entryStatus, 'PENDING');
+    assert.equal(hypSell.currentStatus, 'HYPOTHETICAL_WAIT');
+
+    // Concurrent branch A: WS tick fills entry first at T1 / P1
+    const tickFilled = evaluateJournalRecordOnTick(hypSell, {
+      price: 47875,
+      timestampUtcMs: 1797183720000,
+      tickTimeSec: 1797183720,
+    });
+    assert.equal(tickFilled.entryStatus, 'HIT');
+    assert.equal(tickFilled.entryTriggeredAtMs, 1797183720000);
+    assert.equal(tickFilled.entryTriggerPrice, 47875);
+
+    // Concurrent branch B: Candle reconcile started from PENDING, fills entry at T2 / P2 AND hits TP1
+    const candleFilledAndTp1 = evaluateJournalRecordOnCandles(
+      hypSell,
+      [
+        {
+          time: 1797183780,
+          open: 47860,
+          high: 47890,
+          low: 47590,
+          close: 47600,
+        },
+      ],
+      { candleIntervalSec: 60 },
+    );
+    assert.equal(candleFilledAndTp1.entryStatus, 'HIT');
+    assert.equal(candleFilledAndTp1.tp1Status, 'HIT');
+
+    // Merge must preserve tickFilled's entryTriggeredAtMs & entryTriggerPrice (so Firestore levelSequencePreserved passes!)
+    const merged = mergeJournalRecordProgress(tickFilled, candleFilledAndTp1);
+    assert.equal(merged.entryStatus, 'HIT');
+    assert.equal(merged.entryTriggeredAtMs, 1797183720000);
+    assert.equal(merged.entryTriggerPrice, 47875);
+    assert.equal(merged.tp1Status, 'HIT');
+    assert.equal(merged.currentStatus, 'HYPOTHETICAL_WAIT');
+    assert.ok(merged.events.length >= tickFilled.events.length);
+
+    // Once completed (e.g., SL hit), merging an older/different state must NEVER mutate or regress
+    const completedSl = evaluateJournalRecordOnTick(merged, {
+      price: 47980,
+      timestampUtcMs: 1797183840000,
+      tickTimeSec: 1797183840,
+    });
+    assert.equal(completedSl.completed, true);
+    assert.equal(completedSl.slStatus, 'HIT');
+    const afterCompletedMerge = mergeJournalRecordProgress(completedSl, tickFilled);
+    assert.deepEqual(afterCompletedMerge, completedSl);
+
+    const updatePayload = {
+      ...buildJournalMonitoringUpdateFields(completedSl),
+      updatedAt: '__SERVER_TIMESTAMP__',
+    };
+    assert.deepEqual(
+      Object.keys(updatePayload).sort(),
+      [...mutableKeys].sort(),
+      'Serialized monitoring update keys must match firestore.rules mutableKeys exactly',
+    );
   }
 
   console.log('ALL TRADING JOURNAL & PERFORMANCE TRACKER TESTS PASSED!');

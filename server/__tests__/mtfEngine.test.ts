@@ -472,7 +472,62 @@ function runSuite() {
     }
   }
 
-  console.log('All 9 GOLD AI PRO Multi-Timeframe Analysis Engine scenarios passed.');
+  // ---------------------------------------------------------------------------
+  // 10. Intraday (M15/M5) confirms BUY/SELL when H4 + H1 align despite lagging D1,
+  //     while H4 vs H1 disagreement still returns WAIT
+  // ---------------------------------------------------------------------------
+  {
+    const snapsBullIntraday = buildSnapshotMap(snapshotTimestamp, {
+      D1: 'BEAR', // Slow macro D1 still bearish while intraday H4..M1 shifted bullish
+      H4: 'BULL',
+      H1: 'BULL',
+      M30: 'BULL',
+      M15: 'BULL',
+      M5: 'BULL',
+      M1: 'BULL',
+    });
+    const resBull = runDecisionFromSnapshots(snapshotTimestamp, 'M15', snapsBullIntraday);
+    assert.equal(resBull.mtfReport.higherTimeframeBias, 'MIXED');
+    assert.equal(resBull.decision.signal, 'BUY', `Expected intraday BUY on aligned H4+H1+M15+M5+M1, got ${resBull.decision.signal}: ${resBull.decision.diagnostics.exactWaitReason}`);
+    assert.equal(resBull.decision.diagnostics.conditionsFailed.length, 0);
+    assert.equal(resBull.decision.diagnostics.exactWaitReason, null);
+
+    // Exact mirror -> SELL
+    const snapsBearIntraday = buildSnapshotMap(snapshotTimestamp, {
+      D1: 'BULL',
+      H4: 'BEAR',
+      H1: 'BEAR',
+      M30: 'BEAR',
+      M15: 'BEAR',
+      M5: 'BEAR',
+      M1: 'BEAR',
+    });
+    const resBear = runDecisionFromSnapshots(snapshotTimestamp, 'M15', snapsBearIntraday);
+    assert.equal(resBear.mtfReport.higherTimeframeBias, 'MIXED');
+    assert.equal(resBear.decision.signal, 'SELL', `Expected intraday SELL mirror, got ${resBear.decision.signal}`);
+    assert.equal(resBear.decision.diagnostics.sellScore, resBull.decision.diagnostics.buyScore);
+    assert.equal(resBear.decision.diagnostics.buyScore, resBull.decision.diagnostics.sellScore);
+
+    // H4 vs H1 disagreement must still block intraday BUY/SELL -> WAIT
+    const snapsH4H1Conflict = buildSnapshotMap(snapshotTimestamp, {
+      D1: 'BEAR',
+      H4: 'BEAR',
+      H1: 'BULL',
+      M30: 'BULL',
+      M15: 'BULL',
+      M5: 'BULL',
+      M1: 'BULL',
+    });
+    const resConflict = runDecisionFromSnapshots(snapshotTimestamp, 'M15', snapsH4H1Conflict);
+    assert.equal(resConflict.decision.signal, 'WAIT');
+    assert.ok(
+      resConflict.decision.diagnostics.conditionsFailed.some((g) => g.key === 'htf_support'),
+      'H4 vs H1 conflict must fail htf_support gate',
+    );
+    assert.ok(Boolean(resConflict.decision.diagnostics.exactWaitReason));
+  }
+
+  console.log('All 10 GOLD AI PRO Multi-Timeframe Analysis Engine scenarios passed.');
 }
 
 runSuite();

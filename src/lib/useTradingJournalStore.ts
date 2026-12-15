@@ -24,10 +24,12 @@ import {
   createJournalRecordFromAnalysis,
   evaluateJournalRecordOnTick,
   filterJournalRecords,
+  mergeJournalRecordProgress,
   parseAndValidateJournalBackup,
 } from './journalEngine';
 import {
   createJournalRecordInFirestore,
+  fetchJournalRecordFromFirestore,
   loadJournalRecordsFromFirestore,
   updateJournalRecordOutcomeInFirestore,
 } from './journalRepository';
@@ -44,6 +46,23 @@ function hasMeaningfulOutcomeChange(a: JournalRecord, b: JournalRecord): boolean
     a.completed !== b.completed ||
     a.events.length !== b.events.length ||
     a.ambiguousReason !== b.ambiguousReason
+  );
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('Missing or insufficient permissions') ||
+    raw.includes('permission-denied')
+  );
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('the client is offline') ||
+    raw.includes('unavailable') ||
+    raw.includes('network')
   );
 }
 
@@ -71,36 +90,143 @@ export function useTradingJournalStore(params: {
   const signingInRef = useRef(false);
   signingInRef.current = signingIn;
   const recordsRef = useRef<JournalRecord[]>(records);
-  recordsRef.current = records;
   const pendingUnsavedRef = useRef<JournalRecord[]>(pendingUnsavedRecords);
   pendingUnsavedRef.current = pendingUnsavedRecords;
   const userRef = useRef<User | null>(user);
   userRef.current = user;
-  const dirtyOutcomeIdsRef = useRef<Set<string>>(new Set());
+  const pendingFlushMapRef = useRef<Map<string, JournalRecord>>(new Map());
+  const flushedCompletedIdsRef = useRef<Set<string>>(new Set());
+  const blockedUpdateIdsRef = useRef<Set<string>>(new Set());
+  const retryCountsRef = useRef<Map<string, number>>(new Map());
+  const flushInFlightRef = useRef<boolean>(false);
+  const flushAgainRef = useRef<boolean>(false);
+  const reconcileInFlightRef = useRef<boolean>(false);
   const flushTimerRef = useRef<number | null>(null);
   const lastReconcileTriggerRef = useRef<number>(0);
 
-  // Flush dirty outcome updates to Firestore safely with debouncing (no per-tick write storms!)
+  const commitRecords = useCallback(
+    (updater: JournalRecord[] | ((prev: JournalRecord[]) => JournalRecord[])) => {
+      const next =
+        typeof updater === 'function' ? updater(recordsRef.current) : updater;
+      recordsRef.current = next;
+      setRecords(next);
+      return next;
+    },
+    [],
+  );
+
+  const queueRecordForFlush = useCallback((rec: JournalRecord) => {
+    if (
+      flushedCompletedIdsRef.current.has(rec.analysisId) ||
+      blockedUpdateIdsRef.current.has(rec.analysisId)
+    ) {
+      return;
+    }
+    const prevQueued = pendingFlushMapRef.current.get(rec.analysisId);
+    pendingFlushMapRef.current.set(
+      rec.analysisId,
+      prevQueued ? mergeJournalRecordProgress(prevQueued, rec) : rec,
+    );
+  }, []);
+
+  // Flush dirty outcome updates sequentially to Firestore (no overlapping per-doc races or retry storms)
   const flushDirtyUpdates = useCallback(async () => {
     const uid = userRef.current?.uid;
-    if (!uid || dirtyOutcomeIdsRef.current.size === 0) return;
+    if (!uid || pendingFlushMapRef.current.size === 0) return;
 
-    const idsToFlush = Array.from(dirtyOutcomeIdsRef.current);
-    dirtyOutcomeIdsRef.current.clear();
+    if (flushInFlightRef.current) {
+      flushAgainRef.current = true;
+      return;
+    }
 
-    for (const id of idsToFlush) {
-      const rec = recordsRef.current.find((r) => r.analysisId === id);
-      if (!rec) continue;
-      try {
-        await updateJournalRecordOutcomeInFirestore(uid, rec);
-        setDbError(null);
-      } catch (err) {
-        // Re-queue failed update so nothing is silently dropped
-        dirtyOutcomeIdsRef.current.add(id);
-        setDbError(formatFriendlyDatabaseError(err));
+    flushInFlightRef.current = true;
+    try {
+      const batch = Array.from(pendingFlushMapRef.current.entries());
+      pendingFlushMapRef.current.clear();
+
+      for (const [id, queuedRec] of batch) {
+        if (
+          flushedCompletedIdsRef.current.has(id) ||
+          blockedUpdateIdsRef.current.has(id)
+        ) {
+          continue;
+        }
+        const latestLocal = recordsRef.current.find((r) => r.analysisId === id);
+        const recToWrite = latestLocal
+          ? mergeJournalRecordProgress(queuedRec, latestLocal)
+          : queuedRec;
+
+        try {
+          await updateJournalRecordOutcomeInFirestore(uid, recToWrite);
+          retryCountsRef.current.delete(id);
+          if (recToWrite.completed) {
+            flushedCompletedIdsRef.current.add(id);
+          }
+          setDbError(null);
+        } catch (err) {
+          if (isPermissionDeniedError(err)) {
+            // Reconcile against authoritative Firestore state before giving up or retrying
+            try {
+              const remote = await fetchJournalRecordFromFirestore(uid, id);
+              if (remote) {
+                if (remote.completed) {
+                  flushedCompletedIdsRef.current.add(id);
+                  commitRecords((prev) =>
+                    prev.map((r) => (r.analysisId === id ? remote : r)),
+                  );
+                  setDbError(null);
+                  continue;
+                }
+                const merged = mergeJournalRecordProgress(remote, recToWrite);
+                if (hasMeaningfulOutcomeChange(remote, merged)) {
+                  commitRecords((prev) =>
+                    prev.map((r) => (r.analysisId === id ? merged : r)),
+                  );
+                  await updateJournalRecordOutcomeInFirestore(uid, merged);
+                  retryCountsRef.current.delete(id);
+                  if (merged.completed) {
+                    flushedCompletedIdsRef.current.add(id);
+                  }
+                  setDbError(null);
+                  continue;
+                }
+                commitRecords((prev) =>
+                  prev.map((r) => (r.analysisId === id ? remote : r)),
+                );
+                setDbError(null);
+                continue;
+              }
+            } catch (recoveryErr) {
+              blockedUpdateIdsRef.current.add(id);
+              setDbError(formatFriendlyDatabaseError(recoveryErr));
+              continue;
+            }
+            // Do not infinite-retry non-recoverable permission errors
+            blockedUpdateIdsRef.current.add(id);
+            setDbError(formatFriendlyDatabaseError(err));
+            continue;
+          }
+
+          if (isTransientNetworkError(err)) {
+            const attempts = (retryCountsRef.current.get(id) ?? 0) + 1;
+            if (attempts <= 3 && !pendingFlushMapRef.current.has(id)) {
+              retryCountsRef.current.set(id, attempts);
+              pendingFlushMapRef.current.set(id, recToWrite);
+            }
+          }
+          setDbError(formatFriendlyDatabaseError(err));
+        }
+      }
+    } finally {
+      flushInFlightRef.current = false;
+      if (flushAgainRef.current && pendingFlushMapRef.current.size > 0) {
+        flushAgainRef.current = false;
+        void flushDirtyUpdates();
+      } else {
+        flushAgainRef.current = false;
       }
     }
-  }, []);
+  }, [commitRecords]);
 
   const scheduleFlushUpdates = useCallback(() => {
     if (flushTimerRef.current !== null) return;
@@ -121,14 +247,22 @@ export function useTradingJournalStore(params: {
   // Reconcile non-completed journal records against Twelve Data server tick buffers + historical M1/TF OHLC bars
   const reconcileWithMarket = useCallback(
     async (explicitRecords?: JournalRecord[]) => {
+      if (reconcileInFlightRef.current) return;
       const source = explicitRecords ?? recordsRef.current;
-      const openMonitoring = source.filter((r) => !r.completed && r.entryPrice !== null);
+      const openMonitoring = source.filter(
+        (r) =>
+          !r.completed &&
+          r.entryPrice !== null &&
+          !flushedCompletedIdsRef.current.has(r.analysisId) &&
+          !blockedUpdateIdsRef.current.has(r.analysisId),
+      );
       if (openMonitoring.length === 0) return;
 
       const now = Date.now();
       if (!explicitRecords && now - lastReconcileTriggerRef.current < 5_000) return;
       lastReconcileTriggerRef.current = now;
 
+      reconcileInFlightRef.current = true;
       setReconciling(true);
       try {
         const res = await safeFetchJson<JournalReconcileApiResponse>(
@@ -147,39 +281,41 @@ export function useTradingJournalStore(params: {
         const updatedMap = new Map(
           res.data.records.map((r) => [r.analysisId, r] as const),
         );
-        const changedIds: string[] = [];
+        const changedRecords: JournalRecord[] = [];
 
-        setRecords((prev) =>
+        commitRecords((prev) =>
           prev.map((existing) => {
-            const next = updatedMap.get(existing.analysisId);
-            if (!next) return existing;
-            if (hasMeaningfulOutcomeChange(existing, next)) {
-              changedIds.push(next.analysisId);
-              return next;
+            const serverNext = updatedMap.get(existing.analysisId);
+            if (!serverNext || existing.completed) return existing;
+            const merged = mergeJournalRecordProgress(existing, serverNext);
+            if (hasMeaningfulOutcomeChange(existing, merged)) {
+              changedRecords.push(merged);
+              return merged;
             }
             if (
-              (next.lastEvaluatedCandleTimeSec ?? 0) >
+              (merged.lastEvaluatedCandleTimeSec ?? 0) >
               (existing.lastEvaluatedCandleTimeSec ?? 0)
             ) {
-              return next;
+              return merged;
             }
             return existing;
           }),
         );
 
-        if (changedIds.length > 0) {
-          for (const id of changedIds) {
-            dirtyOutcomeIdsRef.current.add(id);
+        if (changedRecords.length > 0) {
+          for (const rec of changedRecords) {
+            queueRecordForFlush(rec);
           }
           await flushDirtyUpdates();
         }
       } catch {
         // Keep current verified states cleanly if network momentarily fails
       } finally {
+        reconcileInFlightRef.current = false;
         setReconciling(false);
       }
     },
-    [flushDirtyUpdates],
+    [commitRecords, flushDirtyUpdates, queueRecordForFlush],
   );
 
   // Auth listener + automatic cloud load & startup reconciliation
@@ -189,12 +325,21 @@ export function useTradingJournalStore(params: {
       setAuthReady(true);
 
       if (!nextUser) {
+        pendingFlushMapRef.current.clear();
+        flushedCompletedIdsRef.current.clear();
+        blockedUpdateIdsRef.current.clear();
+        retryCountsRef.current.clear();
+        commitRecords([]);
         setLoadingCloud(false);
         return;
       }
 
       setLoadingCloud(true);
       setDbError(null);
+      pendingFlushMapRef.current.clear();
+      flushedCompletedIdsRef.current.clear();
+      blockedUpdateIdsRef.current.clear();
+      retryCountsRef.current.clear();
       try {
         const conn = await testFirestoreConnection();
         if (conn.offline && conn.message) {
@@ -202,6 +347,11 @@ export function useTradingJournalStore(params: {
         }
 
         const loaded = await loadJournalRecordsFromFirestore(nextUser.uid);
+        for (const rec of loaded) {
+          if (rec.completed) {
+            flushedCompletedIdsRef.current.add(rec.analysisId);
+          }
+        }
 
         // Flush any records generated while offline / awaiting sign-in cleanly without duplicates
         const existingIds = new Set(loaded.map((r) => r.analysisId));
@@ -221,6 +371,9 @@ export function useTradingJournalStore(params: {
             );
             if (writeRes.created || writeRes.duplicate) {
               syncedPending.push(withOwner);
+              if (withOwner.completed) {
+                flushedCompletedIdsRef.current.add(withOwner.analysisId);
+              }
             }
           } catch (pendingErr) {
             stillUnsaved.push(pending);
@@ -231,7 +384,7 @@ export function useTradingJournalStore(params: {
         const combined = [...syncedPending, ...loaded].sort(
           (a, b) => b.analyzedAtUtcMs - a.analyzedAtUtcMs,
         );
-        setRecords(combined);
+        commitRecords(combined);
         setPendingUnsavedRecords(stillUnsaved);
         if (stillUnsaved.length > 0) {
           setDbError(
@@ -273,17 +426,17 @@ export function useTradingJournalStore(params: {
 
       if (hasMeaningfulOutcomeChange(rec, updated)) {
         anyStateChanged = true;
-        dirtyOutcomeIdsRef.current.add(updated.analysisId);
+        queueRecordForFlush(updated);
         return updated;
       }
       return updated !== rec ? updated : rec;
     });
 
     if (anyStateChanged) {
-      setRecords(nextRecords);
+      commitRecords(nextRecords);
       scheduleFlushUpdates();
     }
-  }, [latestPricesBySymbol, scheduleFlushUpdates]);
+  }, [latestPricesBySymbol, commitRecords, queueRecordForFlush, scheduleFlushUpdates]);
 
   // Reconcile automatically when WebSocket reconnects or as 60s REST fallback if WebSocket isn't live
   const prevStreamStateRef = useRef<string | undefined>(undefined);
@@ -334,11 +487,14 @@ export function useTradingJournalStore(params: {
       try {
         const res = await createJournalRecordInFirestore(uid, newRecord);
         if (res.created) {
-          setRecords((prev) =>
+          commitRecords((prev) =>
             [newRecord, ...prev.filter((r) => r.analysisId !== newRecord.analysisId)].sort(
               (a, b) => b.analyzedAtUtcMs - a.analyzedAtUtcMs,
             ),
           );
+          if (newRecord.completed) {
+            flushedCompletedIdsRef.current.add(newRecord.analysisId);
+          }
           setLastSavedId(newRecord.analysisId);
           setDbError(null);
         }
@@ -354,7 +510,7 @@ export function useTradingJournalStore(params: {
         return { saved: false, error: friendly };
       }
     },
-    [],
+    [commitRecords],
   );
 
   const retryPendingCloudSaves = useCallback(async () => {
@@ -386,7 +542,10 @@ export function useTradingJournalStore(params: {
     }
 
     if (synced.length > 0) {
-      setRecords((prev) => {
+      for (const s of synced) {
+        if (s.completed) flushedCompletedIdsRef.current.add(s.analysisId);
+      }
+      commitRecords((prev) => {
         const map = new Map(prev.map((r) => [r.analysisId, r] as const));
         for (const s of synced) {
           if (!map.has(s.analysisId)) map.set(s.analysisId, s);
@@ -399,7 +558,7 @@ export function useTradingJournalStore(params: {
     setPendingUnsavedRecords(remaining);
     setDbError(lastErr);
     await flushDirtyUpdates();
-  }, [pendingUnsavedRecords, flushDirtyUpdates]);
+  }, [pendingUnsavedRecords, flushDirtyUpdates, commitRecords]);
 
   const restoreFromJsonBackup = useCallback(
     async (
@@ -445,6 +604,9 @@ export function useTradingJournalStore(params: {
           const res = await createJournalRecordInFirestore(uid, rec);
           if (res.created) {
             importedRecords.push(rec);
+            if (rec.completed) {
+              flushedCompletedIdsRef.current.add(rec.analysisId);
+            }
           } else if (res.duplicate) {
             duplicateFromServer += 1;
           }
@@ -452,7 +614,7 @@ export function useTradingJournalStore(params: {
           const friendly = formatFriendlyDatabaseError(err);
           setDbError(friendly);
           if (importedRecords.length > 0) {
-            setRecords((prev) =>
+            commitRecords((prev) =>
               [...importedRecords, ...prev].sort(
                 (a, b) => b.analyzedAtUtcMs - a.analyzedAtUtcMs,
               ),
@@ -469,7 +631,7 @@ export function useTradingJournalStore(params: {
       }
 
       if (importedRecords.length > 0) {
-        setRecords((prev) =>
+        commitRecords((prev) =>
           [...importedRecords, ...prev].sort(
             (a, b) => b.analyzedAtUtcMs - a.analyzedAtUtcMs,
           ),
@@ -484,7 +646,7 @@ export function useTradingJournalStore(params: {
         rejectedCount: parsed.rejectedCount,
       };
     },
-    [],
+    [commitRecords],
   );
 
   const handleSignIn = useCallback(async () => {
@@ -504,12 +666,16 @@ export function useTradingJournalStore(params: {
     try {
       await flushDirtyUpdates();
       await signOutJournal();
-      setRecords([]);
+      pendingFlushMapRef.current.clear();
+      flushedCompletedIdsRef.current.clear();
+      blockedUpdateIdsRef.current.clear();
+      retryCountsRef.current.clear();
+      commitRecords([]);
       setDbError(null);
     } catch (err) {
       setDbError(formatFriendlyDatabaseError(err));
     }
-  }, [flushDirtyUpdates]);
+  }, [flushDirtyUpdates, commitRecords]);
 
   const filteredRecords = useMemo(
     () => filterJournalRecords(records, filters),

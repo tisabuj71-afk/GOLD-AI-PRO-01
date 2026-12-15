@@ -103,6 +103,22 @@ export async function createJournalRecordInFirestore(
   }
 }
 
+export async function fetchJournalRecordFromFirestore(
+  uid: string,
+  analysisId: string,
+): Promise<JournalRecord | null> {
+  const safeId = sanitizeAnalysisId(analysisId, Date.now());
+  const docPath = getJournalDocPath(uid, safeId);
+  const docRef = doc(db, 'users', uid, 'journalEntries', safeId);
+  try {
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) return null;
+    return validateJournalRecordIntegrity(snap.data(), uid);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, docPath);
+  }
+}
+
 export async function updateJournalRecordOutcomeInFirestore(
   uid: string,
   record: JournalRecord,

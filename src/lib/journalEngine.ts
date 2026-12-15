@@ -405,7 +405,12 @@ export function evaluateJournalRecordOnTick(
   },
 ): JournalRecord {
   const { price, timestampUtcMs, tickTimeSec } = tick;
-  if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(timestampUtcMs)) {
+  if (
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    !Number.isFinite(timestampUtcMs) ||
+    !Number.isFinite(tickTimeSec)
+  ) {
     return record;
   }
   if (record.completed) return record;
@@ -833,6 +838,116 @@ export function evaluateJournalRecordOnCandles(
   return next;
 }
 
+function maxNullableWatermark(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
+
+/**
+ * Monotonically merges `candidate` progress onto an authoritative `base` record.
+ * Never regresses a completed record, never overwrites already-HIT timestamps/prices,
+ * and never shrinks the event timeline.
+ */
+export function mergeJournalRecordProgress(
+  base: JournalRecord,
+  candidate: JournalRecord,
+): JournalRecord {
+  if (base.analysisId !== candidate.analysisId) return base;
+  if (base.completed) return base;
+
+  const next: JournalRecord = {
+    ...base,
+    events: [...base.events],
+    lastMonitoredAtMs: Math.max(base.lastMonitoredAtMs, candidate.lastMonitoredAtMs),
+    lastEvaluatedCandleTimeSec: maxNullableWatermark(
+      base.lastEvaluatedCandleTimeSec,
+      candidate.lastEvaluatedCandleTimeSec,
+    ),
+    lastEvaluatedTickTimeSec: maxNullableWatermark(
+      base.lastEvaluatedTickTimeSec,
+      candidate.lastEvaluatedTickTimeSec,
+    ),
+  };
+
+  if (base.entryStatus !== 'HIT' && candidate.entryStatus !== 'PENDING') {
+    next.entryStatus = candidate.entryStatus;
+    if (candidate.entryStatus === 'HIT') {
+      next.entryTriggeredAtMs = candidate.entryTriggeredAtMs;
+      next.entryTriggerPrice = candidate.entryTriggerPrice;
+    }
+  }
+
+  if (base.slStatus !== 'HIT' && candidate.slStatus !== 'PENDING') {
+    next.slStatus = candidate.slStatus;
+    if (candidate.slStatus === 'HIT') {
+      next.slHitAtMs = candidate.slHitAtMs;
+      next.slHitPrice = candidate.slHitPrice;
+    }
+  }
+
+  if (base.tp1Status !== 'HIT' && candidate.tp1Status !== 'PENDING') {
+    next.tp1Status = candidate.tp1Status;
+    if (candidate.tp1Status === 'HIT') {
+      next.tp1HitAtMs = candidate.tp1HitAtMs;
+      next.tp1HitPrice = candidate.tp1HitPrice;
+    }
+  }
+
+  if (base.tp2Status !== 'HIT' && candidate.tp2Status !== 'PENDING') {
+    next.tp2Status = candidate.tp2Status;
+    if (candidate.tp2Status === 'HIT') {
+      next.tp2HitAtMs = candidate.tp2HitAtMs;
+      next.tp2HitPrice = candidate.tp2HitPrice;
+    }
+  }
+
+  if (base.tp3Status !== 'HIT' && candidate.tp3Status !== 'PENDING') {
+    next.tp3Status = candidate.tp3Status;
+    if (candidate.tp3Status === 'HIT') {
+      next.tp3HitAtMs = candidate.tp3HitAtMs;
+      next.tp3HitPrice = candidate.tp3HitPrice;
+    }
+  }
+
+  next.ambiguousReason = base.ambiguousReason ?? candidate.ambiguousReason;
+  next.completed = Boolean(
+    base.completed ||
+      candidate.completed ||
+      next.entryStatus === 'INVALIDATED' ||
+      next.entryStatus === 'UNKNOWN' ||
+      next.slStatus === 'HIT' ||
+      next.slStatus === 'UNKNOWN' ||
+      next.tp3Status === 'HIT',
+  );
+
+  if (next.entryStatus === 'INVALIDATED') {
+    if (next.slStatus === 'PENDING') next.slStatus = 'NOT_REACHED';
+    if (next.tp1Status === 'PENDING') next.tp1Status = 'NOT_REACHED';
+    if (next.tp2Status === 'PENDING') next.tp2Status = 'NOT_REACHED';
+    if (next.tp3Status === 'PENDING') next.tp3Status = 'NOT_REACHED';
+  } else if (next.slStatus === 'HIT') {
+    if (next.tp1Status === 'PENDING') next.tp1Status = 'NOT_REACHED';
+    if (next.tp2Status === 'PENDING') next.tp2Status = 'NOT_REACHED';
+    if (next.tp3Status === 'PENDING') next.tp3Status = 'NOT_REACHED';
+  } else if (next.tp3Status === 'HIT') {
+    if (next.slStatus === 'PENDING') next.slStatus = 'NOT_REACHED';
+  }
+
+  for (const evt of candidate.events) {
+    if (next.events.length >= 25) break;
+    if (evt.type === 'ENTRY_TRIGGERED' && base.entryStatus === 'HIT') continue;
+    if (evt.type === 'SL_HIT' && base.slStatus === 'HIT') continue;
+    if (evt.type === 'TP1_HIT' && base.tp1Status === 'HIT') continue;
+    if (evt.type === 'TP2_HIT' && base.tp2Status === 'HIT') continue;
+    if (evt.type === 'TP3_HIT' && base.tp3Status === 'HIT') continue;
+    next.events = appendBoundedEvent(next.events, evt);
+  }
+
+  next.currentStatus = deriveActiveStatus(next);
+  return next;
+}
+
 export function computeJournalStats(records: JournalRecord[]): JournalStatsSummary {
   const confirmed = records.filter((r) => !r.isHypothetical && r.direction !== 'WAIT');
   const buySignals = confirmed.filter((r) => r.direction === 'BUY');
@@ -1152,18 +1267,34 @@ export function validateJournalRecordIntegrity(
         .map((x) => x.slice(0, 280))
     : [];
 
+  const analyzedUtcMs: number = r.analyzedAtUtcMs;
+  const spotAtAnalysis: number = r.marketPriceAtAnalysis;
+
   const rawEvents: JournalEvent[] = Array.isArray(r.events)
     ? r.events
-        .filter((e): e is JournalEvent =>
-          Boolean(
-            e &&
-              typeof e === 'object' &&
-              typeof (e as JournalEvent).id === 'string' &&
-              typeof (e as JournalEvent).type === 'string' &&
-              typeof (e as JournalEvent).timestampUtcMs === 'number',
-          ),
-        )
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
         .slice(0, 25)
+        .map((e, idx) => ({
+          id:
+            typeof e.id === 'string' && e.id.trim().length > 0
+              ? e.id.slice(0, 120)
+              : `evt-${analyzedUtcMs}-${idx}`,
+          type: (typeof e.type === 'string' && e.type.trim().length > 0
+            ? e.type.slice(0, 40)
+            : 'ANALYSIS_CREATED') as JournalEvent['type'],
+          timestampUtcMs:
+            typeof e.timestampUtcMs === 'number' && Number.isFinite(e.timestampUtcMs)
+              ? e.timestampUtcMs
+              : analyzedUtcMs,
+          price:
+            typeof e.price === 'number' && Number.isFinite(e.price)
+              ? e.price
+              : spotAtAnalysis,
+          source: (typeof e.source === 'string' && e.source.trim().length > 0
+            ? e.source.slice(0, 32)
+            : 'ANALYSIS') as JournalEvent['source'],
+          detail: typeof e.detail === 'string' ? e.detail.slice(0, 300) : 'Journal event logged',
+        }))
     : [];
 
   if (rawEvents.length === 0) {
