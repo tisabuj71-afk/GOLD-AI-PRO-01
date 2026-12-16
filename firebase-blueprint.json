@@ -259,6 +259,169 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ActiveAnalysis": {
+      "title": "ActiveAnalysis",
+      "description": "Latest active terminal analysis, chart position drawings, and overlay configuration persisted per user independently from permanent Trading Journal records.",
+      "type": "object",
+      "properties": {
+        "docId": {
+          "type": "string",
+          "enum": ["current"]
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 128
+        },
+        "analysisId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "enum": ["XAUUSD", "XAGUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD"]
+        },
+        "timeframe": {
+          "type": "string",
+          "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1"]
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["BUY", "SELL", "WAIT"]
+        },
+        "isHypothetical": {
+          "type": "boolean"
+        },
+        "hypotheticalDirection": {
+          "type": "string"
+        },
+        "setupAvailable": {
+          "type": "boolean"
+        },
+        "setupQuality": {
+          "type": "number"
+        },
+        "buyScore": {
+          "type": "number"
+        },
+        "sellScore": {
+          "type": "number"
+        },
+        "analyzedAtUtcMs": {
+          "type": "number"
+        },
+        "analyzedAtIsoUtc": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "riyadhDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "riyadhTime": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "marketPriceAtAnalysis": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "entryZoneLow": {
+          "type": "number"
+        },
+        "entryZoneHigh": {
+          "type": "number"
+        },
+        "stopLoss": {
+          "type": "number"
+        },
+        "tp1": {
+          "type": "number"
+        },
+        "tp2": {
+          "type": "number"
+        },
+        "tp3": {
+          "type": "number"
+        },
+        "riskReward": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "reasons": {
+          "type": "array"
+        },
+        "mtfAlignmentSummary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "dataProvider": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "anchoredCandleTimeSec": {
+          "type": "number"
+        },
+        "positionAnchorPrice": {
+          "type": "number"
+        },
+        "activeSignal": {
+          "type": "object"
+        },
+        "positionDrawings": {
+          "type": "array"
+        },
+        "overlayConfig": {
+          "type": "object"
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "docId",
+        "ownerUid",
+        "analysisId",
+        "symbol",
+        "timeframe",
+        "direction",
+        "isHypothetical",
+        "setupAvailable",
+        "setupQuality",
+        "analyzedAtUtcMs",
+        "analyzedAtIsoUtc",
+        "riyadhDate",
+        "riyadhTime",
+        "marketPriceAtAnalysis",
+        "riskReward",
+        "reasons",
+        "mtfAlignmentSummary",
+        "dataProvider",
+        "snapshotId",
+        "activeSignal",
+        "positionDrawings",
+        "overlayConfig",
+        "updatedAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -267,6 +430,12 @@
         "$ref": "#/entities/JournalEntry"
       },
       "description": "Permanent user-owned trading analysis journal entries synced across sessions, devices, and redeployments."
+    },
+    "/users/{userId}/activeAnalysis/{docId}": {
+      "schema": {
+        "$ref": "#/entities/ActiveAnalysis"
+      },
+      "description": "User-owned current active chart analysis, position tool drawings, and overlay configuration restored across reloads and devices without altering journal history."
     }
   }
 }

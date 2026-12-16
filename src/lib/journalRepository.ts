@@ -20,6 +20,7 @@ import {
   buildJournalCreateFields,
   buildJournalMonitoringUpdateFields,
   sanitizeAnalysisId,
+  validateJournalCreatePayload,
   validateJournalRecordIntegrity,
 } from './journalEngine';
 
@@ -95,8 +96,14 @@ export async function createJournalRecordInFirestore(
     handleFirestoreError(error, OperationType.GET, docPath);
   }
 
+  const payload = serializeJournalPayloadForCreate({ ...record, analysisId: safeId }, uid);
+  const preflight = validateJournalCreatePayload(payload, uid, safeId);
+  if (!preflight.valid) {
+    console.warn('[Journal] Pre-flight payload validation warning:', preflight.errors);
+  }
+
   try {
-    await setDoc(docRef, serializeJournalPayloadForCreate({ ...record, analysisId: safeId }, uid));
+    await setDoc(docRef, payload);
     return { created: true, duplicate: false };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, docPath);

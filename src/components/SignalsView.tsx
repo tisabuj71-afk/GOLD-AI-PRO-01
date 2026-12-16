@@ -141,7 +141,7 @@ export function SignalsView({
           <button
             type="button"
             onClick={onRunAnalysis}
-            disabled={!canAnalyze}
+            disabled={!canAnalyze || analyzing}
             aria-busy={analyzing}
             className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#060709] transition-colors hover:bg-[#E5C158] disabled:cursor-not-allowed disabled:bg-[#1A1F2B] disabled:text-[#6B7280]"
           >

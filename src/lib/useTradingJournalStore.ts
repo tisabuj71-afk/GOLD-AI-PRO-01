@@ -13,6 +13,7 @@ import type {
 import {
   auth,
   formatFriendlyDatabaseError,
+  refreshCurrentUserTokenSafely,
   signInWithGoogleJournal,
   signOutJournal,
   testFirestoreConnection,
@@ -461,6 +462,52 @@ export function useTradingJournalStore(params: {
     }, 60_000);
     return () => window.clearInterval(id);
   }, [reconcileWithMarket]);
+
+  // Secure automatic Firebase ID token refresh + resume reconciliation (iOS Safari / backgrounding safe).
+  // Never calls signOut on network disconnect, backgrounding, tab switch, or page refresh.
+  const lastTokenRefreshAtRef = useRef<number>(0);
+  useEffect(() => {
+    if (!user) return;
+    lastTokenRefreshAtRef.current = Date.now();
+
+    const handleResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      const now = Date.now();
+      const shouldForceTokenRefresh = now - lastTokenRefreshAtRef.current >= 45 * 60_000;
+      void refreshCurrentUserTokenSafely(shouldForceTokenRefresh).then((ok) => {
+        if (ok) {
+          lastTokenRefreshAtRef.current = Date.now();
+        }
+      });
+
+      const hasOpen = recordsRef.current.some((r) => !r.completed && r.entryPrice !== null);
+      if (hasOpen) {
+        void reconcileWithMarket();
+      }
+    };
+
+    const refreshTimer = window.setInterval(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      void refreshCurrentUserTokenSafely(true).then((ok) => {
+        if (ok) {
+          lastTokenRefreshAtRef.current = Date.now();
+        }
+      });
+    }, 45 * 60_000);
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('pageshow', handleResume);
+    window.addEventListener('online', handleResume);
+
+    return () => {
+      window.clearInterval(refreshTimer);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('pageshow', handleResume);
+      window.removeEventListener('online', handleResume);
+    };
+  }, [user, reconcileWithMarket]);
 
   const recordAnalysisToJournal = useCallback(
     async (signal: AiSignalResult): Promise<{ saved: boolean; error?: string }> => {

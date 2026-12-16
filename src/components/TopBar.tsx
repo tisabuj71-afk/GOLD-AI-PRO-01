@@ -160,7 +160,7 @@ export function TopBar({
           <button
             type="button"
             onClick={onRunAnalysis}
-            disabled={!canAnalyze}
+            disabled={!canAnalyze || analyzing}
             aria-busy={analyzing}
             className="inline-flex min-h-[40px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg bg-gradient-to-b from-[#F0CF6B] to-[#C89B2B] px-3.5 py-2 text-xs font-extrabold tracking-wide text-[#060709] shadow-[0_0_16px_rgba(212,175,55,0.28)] transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:bg-[#1A1F2B] disabled:from-[#1A1F2B] disabled:to-[#1A1F2B] disabled:text-[#6B7280] disabled:shadow-none focus-visible:outline-2 focus-visible:outline-[#E5C158] sm:px-4"
           >

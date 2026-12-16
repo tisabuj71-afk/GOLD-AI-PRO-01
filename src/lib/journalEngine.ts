@@ -1575,6 +1575,14 @@ function sanitizeEventsForFirestore(
   return cleaned;
 }
 
+function sanitizeSymbol(raw: unknown): string {
+  const cleaned =
+    typeof raw === 'string'
+      ? raw.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 16)
+      : '';
+  return cleaned.length >= 3 ? cleaned : 'XAUUSD';
+}
+
 export function buildJournalCreateFields(
   record: JournalRecord,
   uid: string,
@@ -1617,7 +1625,7 @@ export function buildJournalCreateFields(
   return {
     analysisId: safeId,
     ownerUid: uid,
-    symbol: boundedString(record.symbol, 'XAUUSD', 16),
+    symbol: sanitizeSymbol(record.symbol),
     direction: VALID_DIRECTIONS.has(record.direction) ? record.direction : 'WAIT',
     isHypothetical: Boolean(record.isHypothetical),
     hypotheticalDirection:
@@ -1627,7 +1635,10 @@ export function buildJournalCreateFields(
     timeframe: VALID_TIMEFRAMES.has(record.timeframe) ? record.timeframe : 'M15',
     analyzedAtUtcMs,
     analyzedAtIsoUtc,
-    timezone: boundedString(record.timezone, JOURNAL_TIMEZONE, 64),
+    timezone:
+      typeof record.timezone === 'string' && record.timezone.trim().length >= 2
+        ? record.timezone.trim().slice(0, 64)
+        : JOURNAL_TIMEZONE,
     riyadhDate,
     riyadhTime,
     marketPriceAtAnalysis,
@@ -1717,4 +1728,254 @@ export function buildJournalMonitoringUpdateFields(
     lastEvaluatedCandleTimeSec: finiteOrNull(record.lastEvaluatedCandleTimeSec),
     lastEvaluatedTickTimeSec: finiteOrNull(record.lastEvaluatedTickTimeSec),
   };
+}
+
+const EXPECTED_JOURNAL_CREATE_FIELD_KEYS = [
+  'analysisId',
+  'ownerUid',
+  'symbol',
+  'direction',
+  'isHypothetical',
+  'hypotheticalDirection',
+  'timeframe',
+  'analyzedAtUtcMs',
+  'analyzedAtIsoUtc',
+  'timezone',
+  'riyadhDate',
+  'riyadhTime',
+  'marketPriceAtAnalysis',
+  'entryPrice',
+  'entryZoneLow',
+  'entryZoneHigh',
+  'stopLoss',
+  'tp1',
+  'tp2',
+  'tp3',
+  'riskReward',
+  'riskRewardTp1',
+  'riskRewardTp2',
+  'riskRewardTp3',
+  'setupQuality',
+  'buyScore',
+  'sellScore',
+  'reasons',
+  'explanation',
+  'marketStructure',
+  'dataProvider',
+  'snapshotId',
+  'originalStatus',
+  'anchoredCandleTimeSec',
+  'entryStatus',
+  'entryTriggeredAtMs',
+  'entryTriggerPrice',
+  'slStatus',
+  'slHitAtMs',
+  'slHitPrice',
+  'tp1Status',
+  'tp1HitAtMs',
+  'tp1HitPrice',
+  'tp2Status',
+  'tp2HitAtMs',
+  'tp2HitPrice',
+  'tp3Status',
+  'tp3HitAtMs',
+  'tp3HitPrice',
+  'currentStatus',
+  'ambiguousReason',
+  'completed',
+  'events',
+  'lastMonitoredAtMs',
+  'lastEvaluatedCandleTimeSec',
+  'lastEvaluatedTickTimeSec',
+] as const;
+
+export function validateJournalCreatePayload(
+  payload: Record<string, unknown>,
+  expectedUid?: string,
+  expectedAnalysisId?: string,
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+  const isNumOrNull = (v: unknown) =>
+    v === null || (typeof v === 'number' && Number.isFinite(v));
+  const isStrOrNull = (v: unknown, maxLen: number) =>
+    v === null || (typeof v === 'string' && v.length <= maxLen);
+
+  for (const key of EXPECTED_JOURNAL_CREATE_FIELD_KEYS) {
+    if (!(key in payload)) {
+      errors.push(`missing_key:${key}`);
+    }
+  }
+  const allowedSet = new Set<string>([
+    ...EXPECTED_JOURNAL_CREATE_FIELD_KEYS,
+    'createdAt',
+    'updatedAt',
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowedSet.has(key)) {
+      errors.push(`unexpected_key:${key}`);
+    }
+  }
+
+  const analysisId = payload.analysisId;
+  if (
+    typeof analysisId !== 'string' ||
+    analysisId.length < 4 ||
+    analysisId.length > 128 ||
+    !/^[a-zA-Z0-9_-]+$/.test(analysisId) ||
+    (expectedAnalysisId && analysisId !== expectedAnalysisId)
+  ) {
+    errors.push('invalid:analysisId');
+  }
+
+  const ownerUid = payload.ownerUid;
+  if (
+    typeof ownerUid !== 'string' ||
+    ownerUid.length < 4 ||
+    ownerUid.length > 128 ||
+    (expectedUid && ownerUid !== expectedUid)
+  ) {
+    errors.push('invalid:ownerUid');
+  }
+
+  if (
+    typeof payload.symbol !== 'string' ||
+    payload.symbol.length < 3 ||
+    payload.symbol.length > 16 ||
+    !/^[A-Z0-9_]+$/.test(payload.symbol)
+  ) {
+    errors.push('invalid:symbol');
+  }
+  if (!VALID_DIRECTIONS.has(String(payload.direction))) errors.push('invalid:direction');
+  if (typeof payload.isHypothetical !== 'boolean') errors.push('invalid:isHypothetical');
+  if (
+    payload.hypotheticalDirection !== null &&
+    payload.hypotheticalDirection !== 'BUY' &&
+    payload.hypotheticalDirection !== 'SELL'
+  ) {
+    errors.push('invalid:hypotheticalDirection');
+  }
+  if (!VALID_TIMEFRAMES.has(String(payload.timeframe))) errors.push('invalid:timeframe');
+
+  if (
+    typeof payload.analyzedAtUtcMs !== 'number' ||
+    !Number.isFinite(payload.analyzedAtUtcMs) ||
+    payload.analyzedAtUtcMs <= 0
+  ) {
+    errors.push('invalid:analyzedAtUtcMs');
+  }
+  if (
+    typeof payload.analyzedAtIsoUtc !== 'string' ||
+    payload.analyzedAtIsoUtc.length < 10 ||
+    payload.analyzedAtIsoUtc.length > 40
+  ) {
+    errors.push('invalid:analyzedAtIsoUtc');
+  }
+  if (
+    typeof payload.timezone !== 'string' ||
+    payload.timezone.length < 2 ||
+    payload.timezone.length > 64
+  ) {
+    errors.push('invalid:timezone');
+  }
+  if (typeof payload.riyadhDate !== 'string' || payload.riyadhDate.length !== 10) {
+    errors.push('invalid:riyadhDate');
+  }
+  if (typeof payload.riyadhTime !== 'string' || payload.riyadhTime.length !== 8) {
+    errors.push('invalid:riyadhTime');
+  }
+  if (
+    typeof payload.marketPriceAtAnalysis !== 'number' ||
+    !Number.isFinite(payload.marketPriceAtAnalysis) ||
+    payload.marketPriceAtAnalysis <= 0
+  ) {
+    errors.push('invalid:marketPriceAtAnalysis');
+  }
+
+  for (const numKey of [
+    'entryPrice',
+    'entryZoneLow',
+    'entryZoneHigh',
+    'stopLoss',
+    'tp1',
+    'tp2',
+    'tp3',
+    'buyScore',
+    'sellScore',
+    'anchoredCandleTimeSec',
+    'entryTriggeredAtMs',
+    'entryTriggerPrice',
+    'slHitAtMs',
+    'slHitPrice',
+    'tp1HitAtMs',
+    'tp1HitPrice',
+    'tp2HitAtMs',
+    'tp2HitPrice',
+    'tp3HitAtMs',
+    'tp3HitPrice',
+    'lastEvaluatedCandleTimeSec',
+    'lastEvaluatedTickTimeSec',
+  ]) {
+    if (!isNumOrNull(payload[numKey])) errors.push(`invalid:${numKey}`);
+  }
+
+  if (typeof payload.riskReward !== 'string' || payload.riskReward.length > 32) {
+    errors.push('invalid:riskReward');
+  }
+  for (const strKey of ['riskRewardTp1', 'riskRewardTp2', 'riskRewardTp3']) {
+    if (!isStrOrNull(payload[strKey], 32)) errors.push(`invalid:${strKey}`);
+  }
+  if (!isStrOrNull(payload.ambiguousReason, 600)) errors.push('invalid:ambiguousReason');
+
+  if (
+    typeof payload.setupQuality !== 'number' ||
+    !Number.isFinite(payload.setupQuality) ||
+    payload.setupQuality < 0 ||
+    payload.setupQuality > 100
+  ) {
+    errors.push('invalid:setupQuality');
+  }
+  if (
+    !Array.isArray(payload.reasons) ||
+    payload.reasons.length > 15 ||
+    (payload.reasons.length > 0 &&
+      (typeof payload.reasons[0] !== 'string' || payload.reasons[0].length > 600))
+  ) {
+    errors.push('invalid:reasons');
+  }
+  if (typeof payload.explanation !== 'string' || payload.explanation.length > 2400) {
+    errors.push('invalid:explanation');
+  }
+  if (typeof payload.marketStructure !== 'string' || payload.marketStructure.length > 800) {
+    errors.push('invalid:marketStructure');
+  }
+  if (typeof payload.dataProvider !== 'string' || payload.dataProvider.length > 100) {
+    errors.push('invalid:dataProvider');
+  }
+  if (typeof payload.snapshotId !== 'string' || payload.snapshotId.length > 160) {
+    errors.push('invalid:snapshotId');
+  }
+  if (!VALID_ORIGINAL_STATUSES.has(String(payload.originalStatus))) {
+    errors.push('invalid:originalStatus');
+  }
+  for (const statusKey of ['entryStatus', 'slStatus', 'tp1Status', 'tp2Status', 'tp3Status']) {
+    if (!VALID_LEVEL_STATUSES.has(String(payload[statusKey]))) errors.push(`invalid:${statusKey}`);
+  }
+  if (!VALID_CURRENT_STATUSES.has(String(payload.currentStatus))) {
+    errors.push('invalid:currentStatus');
+  }
+  if (typeof payload.completed !== 'boolean') errors.push('invalid:completed');
+  if (
+    !Array.isArray(payload.events) ||
+    payload.events.length < 1 ||
+    payload.events.length > 25 ||
+    typeof payload.events[0] !== 'object' ||
+    payload.events[0] === null
+  ) {
+    errors.push('invalid:events');
+  }
+  if (typeof payload.lastMonitoredAtMs !== 'number' || !Number.isFinite(payload.lastMonitoredAtMs)) {
+    errors.push('invalid:lastMonitoredAtMs');
+  }
+
+  return { valid: errors.length === 0, errors };
 }

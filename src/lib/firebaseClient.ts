@@ -1,19 +1,94 @@
 import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
+  browserLocalPersistence,
   browserPopupRedirectResolver,
   getAuth,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  setPersistence,
   signInWithPopup,
   signOut as firebaseSignOut,
+  type Auth,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+
+function initPersistentAuth(): Auth {
+  if (typeof window === 'undefined') {
+    return getAuth(app);
+  }
+  try {
+    return initializeAuth(app, {
+      persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    const existing = getAuth(app);
+    void setPersistence(existing, indexedDBLocalPersistence).catch(() =>
+      setPersistence(existing, browserLocalPersistence).catch(() => undefined),
+    );
+    return existing;
+  }
+}
+
+export const auth = initPersistentAuth();
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function ensureAuthPersistence(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    await setPersistence(auth, indexedDBLocalPersistence);
+  } catch {
+    try {
+      await setPersistence(auth, browserLocalPersistence);
+    } catch {
+      // Ignore if environment already locked persistence or running outside DOM
+    }
+  }
+}
+
+function isOfflineOrNetworkError(err: unknown): boolean {
+  const raw =
+    err instanceof Error
+      ? `${(err as { code?: string }).code ?? ''} ${err.message}`
+      : String(err);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('network-request-failed') ||
+    lower.includes('client is offline') ||
+    lower.includes('unavailable') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network')
+  );
+}
+
+/**
+ * Refreshes the Firebase ID token safely when online without ever calling signOut
+ * on transient network disconnections or background/foreground transitions.
+ */
+export async function refreshCurrentUserTokenSafely(
+  forceRefresh = false,
+): Promise<boolean> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return false;
+  }
+  try {
+    await currentUser.getIdToken(forceRefresh);
+    return true;
+  } catch (err) {
+    if (isOfflineOrNetworkError(err)) {
+      return false;
+    }
+    return false;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -91,7 +166,9 @@ export async function testFirestoreConnection(): Promise<{
   }
 }
 
-void testFirestoreConnection();
+if (typeof window !== 'undefined') {
+  void testFirestoreConnection();
+}
 
 let activeSignInPromise: Promise<void> | null = null;
 
@@ -112,6 +189,7 @@ export async function signInWithGoogleJournal(): Promise<void> {
 
   activeSignInPromise = (async () => {
     try {
+      await ensureAuthPersistence();
       await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
     } catch (err) {
       if (isPopupRaceOrAssertionError(err)) {

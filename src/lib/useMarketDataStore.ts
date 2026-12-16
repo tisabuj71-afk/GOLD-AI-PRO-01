@@ -466,42 +466,58 @@ export function useMarketDataStore(
     };
   }, [symbol, timeframe, fetchCandles]);
 
-  // Controlled 30s Auto-Refresh with visibility pause + backoff guard + zero overlapping requests
+  const symbolRef = useRef(symbol);
+  symbolRef.current = symbol;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
+  const backoffUntilRef = useRef(backoffUntil);
+  backoffUntilRef.current = backoffUntil;
+
+  // Controlled 30s Auto-Refresh + automatic resume refresh when returning from background/sleep or offline recovery
   useEffect(() => {
-    const onVisibility = () => {
+    const onVisibilityOrResume = () => {
       const hidden = document.visibilityState === 'hidden';
       setIsPageHidden(hidden);
-      if (!hidden && autoRefresh) {
+      if (!hidden) {
         const elapsed = Date.now() - lastSuccessfulRef.current;
+        const bo = backoffUntilRef.current;
         if (
-          elapsed >= 30_000 &&
+          elapsed >= 15_000 &&
           !inFlightCandleRef.current &&
-          (!backoffUntil || Date.now() >= backoffUntil)
+          (!bo || Date.now() >= bo)
         ) {
-          void fetchCandles(symbol, timeframe, true);
+          void fetchCandles(symbolRef.current, timeframeRef.current, true);
         }
       }
     };
 
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onVisibilityOrResume);
+    window.addEventListener('pageshow', onVisibilityOrResume);
+    window.addEventListener('online', onVisibilityOrResume);
+
     if (!autoRefresh) {
       return () => {
-        document.removeEventListener('visibilitychange', onVisibility);
+        document.removeEventListener('visibilitychange', onVisibilityOrResume);
+        window.removeEventListener('pageshow', onVisibilityOrResume);
+        window.removeEventListener('online', onVisibilityOrResume);
       };
     }
 
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       if (inFlightCandleRef.current) return;
-      if (backoffUntil && Date.now() < backoffUntil) return;
+      const bo = backoffUntilRef.current;
+      if (bo && Date.now() < bo) return;
       void fetchCandles(symbol, timeframe, true);
     }, 30_000);
 
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onVisibilityOrResume);
+      window.removeEventListener('pageshow', onVisibilityOrResume);
+      window.removeEventListener('online', onVisibilityOrResume);
     };
-  }, [autoRefresh, symbol, timeframe, backoffUntil, fetchCandles]);
+  }, [autoRefresh, symbol, timeframe, fetchCandles]);
 
   // Real-time /ws/market WebSocket client for genuine Twelve Data tick-driven forming candles
   useEffect(() => {
@@ -510,9 +526,14 @@ export function useMarketDataStore(
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+    let lastWsActivityAt = Date.now();
 
     const connect = () => {
       if (disposed) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const url = `${proto}//${window.location.host}/ws/market`;
       try {
@@ -525,11 +546,13 @@ export function useMarketDataStore(
       ws.onopen = () => {
         if (disposed) return;
         attempt = 0;
+        lastWsActivityAt = Date.now();
         setWsClientConnected(true);
       };
 
       ws.onmessage = (event) => {
         if (disposed || typeof event.data !== 'string') return;
+        lastWsActivityAt = Date.now();
         let msg: MarketWsServerMessage;
         try {
           msg = JSON.parse(event.data) as MarketWsServerMessage;
@@ -692,9 +715,35 @@ export function useMarketDataStore(
       };
     };
 
+    const ensureLiveSocket = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const staleSocket =
+        !ws ||
+        ws.readyState === WebSocket.CLOSED ||
+        ws.readyState === WebSocket.CLOSING ||
+        (ws.readyState === WebSocket.OPEN && Date.now() - lastWsActivityAt > 30_000);
+      if (staleSocket) {
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+        attempt = 0;
+        connect();
+      }
+    };
+
     connect();
+    document.addEventListener('visibilitychange', ensureLiveSocket);
+    window.addEventListener('pageshow', ensureLiveSocket);
+    window.addEventListener('online', ensureLiveSocket);
+
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', ensureLiveSocket);
+      window.removeEventListener('pageshow', ensureLiveSocket);
+      window.removeEventListener('online', ensureLiveSocket);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       try {
         ws?.close();

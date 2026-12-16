@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ActiveAnalysisState,
   AiSignalResult,
   AnalyzeApiResponse,
   BacktestApiResponse,
@@ -27,6 +28,17 @@ import {
   resetPositionDrawingLevels,
   savePositionDrawings,
 } from './lib/positionTool';
+import {
+  buildActiveAnalysisState,
+  clearActiveAnalysisExistsCache,
+  clearActiveAnalysisLocal,
+  loadActiveAnalysisFromFirestore,
+  loadActiveAnalysisLocal,
+  normalizeOverlayConfig,
+  reconcileActiveAnalysisStates,
+  saveActiveAnalysisLocal,
+  saveActiveAnalysisToFirestore,
+} from './lib/activeAnalysisRepository';
 import { loadSavedTimezone, saveTimezonePreference } from './lib/timezones';
 import { TopBar } from './components/TopBar';
 import { MobileBottomNav } from './components/MobileBottomNav';
@@ -96,20 +108,85 @@ function loadSavedToggles(): ChartOverlayToggles {
   }
 }
 
-function createInitialLifecycleState(): AnalysisLifecycleState {
+function saveTogglesLocal(next: ChartOverlayToggles): void {
+  try {
+    localStorage.setItem(CHART_TOGGLES_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function mergeSignalIntoHistory(
+  history: AiSignalResult[],
+  activeSignal: AiSignalResult,
+): AiSignalResult[] {
+  const activeNormalized: AiSignalResult = {
+    ...activeSignal,
+    lifecycleStatus: 'ACTIVE',
+  };
+  const rest = markSignalsSuperseded(
+    history.filter((s) => s.id !== activeNormalized.id),
+  );
+  return [activeNormalized, ...rest].slice(0, 25);
+}
+
+function createInitialBootState(): {
+  symbol: MarketSymbol;
+  timeframe: Timeframe;
+  toggles: ChartOverlayToggles;
+  lifecycle: AnalysisLifecycleState;
+} {
+  const savedActive = loadActiveAnalysisLocal();
   const savedSignals = loadSavedSignals();
+
+  if (savedActive) {
+    const activeSig: AiSignalResult = {
+      ...savedActive.activeSignal,
+      lifecycleStatus: 'ACTIVE',
+    };
+    const reconciledDrawings = reconcileSavedPositionDrawings(
+      savedActive.positionDrawings,
+      [activeSig],
+    );
+    const mergedHistory = mergeSignalIntoHistory(savedSignals, activeSig);
+    savePositionDrawings(reconciledDrawings);
+    saveSignalHistory(mergedHistory);
+
+    return {
+      symbol: savedActive.symbol,
+      timeframe: savedActive.timeframe,
+      toggles: normalizeOverlayConfig(savedActive.overlayConfig),
+      lifecycle: {
+        activeRequestId: activeSig.requestId ?? null,
+        analyzing: false,
+        activeSignal: activeSig,
+        positionDrawings: reconciledDrawings,
+        signalHistory: mergedHistory,
+        analysisError: null,
+        analysisErrorMeta: null,
+      },
+    };
+  }
+
   const initialActive =
     savedSignals.find((s) => s.lifecycleStatus === 'ACTIVE') ?? null;
+  const savedToggles = loadSavedToggles();
 
   if (!initialActive) {
     savePositionDrawings([]);
     return {
-      activeRequestId: null,
-      analyzing: false,
-      activeSignal: null,
-      positionDrawings: [],
-      signalHistory: markSignalsSuperseded(savedSignals),
-      analysisError: null,
+      symbol: 'XAUUSD',
+      timeframe: 'M15',
+      toggles: savedToggles,
+      lifecycle: {
+        activeRequestId: null,
+        analyzing: false,
+        activeSignal: null,
+        positionDrawings: [],
+        signalHistory: markSignalsSuperseded(savedSignals),
+        analysisError: null,
+        analysisErrorMeta: null,
+      },
     };
   }
 
@@ -118,19 +195,27 @@ function createInitialLifecycleState(): AnalysisLifecycleState {
   savePositionDrawings(reconciled);
 
   return {
-    activeRequestId: initialActive.requestId ?? null,
-    analyzing: false,
-    activeSignal: initialActive,
-    positionDrawings: reconciled,
-    signalHistory: savedSignals,
-    analysisError: null,
+    symbol: initialActive.symbol,
+    timeframe: initialActive.timeframe,
+    toggles: savedToggles,
+    lifecycle: {
+      activeRequestId: initialActive.requestId ?? null,
+      analyzing: false,
+      activeSignal: initialActive,
+      positionDrawings: reconciled,
+      signalHistory: savedSignals,
+      analysisError: null,
+      analysisErrorMeta: null,
+    },
   };
 }
 
 export default function App() {
+  const initialBoot = useMemo(createInitialBootState, []);
+
   const [activeView, setActiveView] = useState<AppView>('terminal');
-  const [symbol, setSymbol] = useState<MarketSymbol>('XAUUSD');
-  const [timeframe, setTimeframe] = useState<Timeframe>('M15');
+  const [symbol, setSymbol] = useState<MarketSymbol>(initialBoot.symbol);
+  const [timeframe, setTimeframe] = useState<Timeframe>(initialBoot.timeframe);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
   const [chartOnly, setChartOnly] = useState<boolean>(false);
   const savedScrollYRef = useRef<number>(0);
@@ -157,11 +242,11 @@ export default function App() {
   });
   const [journalAlertDismissed, setJournalAlertDismissed] = useState(false);
 
-  const [toggles, setToggles] = useState<ChartOverlayToggles>(loadSavedToggles);
+  const [toggles, setToggles] = useState<ChartOverlayToggles>(initialBoot.toggles);
   const [timezone, setTimezone] = useState<string>(loadSavedTimezone);
 
   const [lifecycleState, setLifecycleState] = useState<AnalysisLifecycleState>(
-    createInitialLifecycleState,
+    initialBoot.lifecycle,
   );
 
   const coordinatorRef = useRef<AnalysisRequestCoordinator | null>(null);
@@ -176,8 +261,203 @@ export default function App() {
     );
   }
 
+  const journalUidRef = useRef<string | null>(journal.user?.uid ?? null);
+  journalUidRef.current = journal.user?.uid ?? null;
+  const togglesRef = useRef<ChartOverlayToggles>(toggles);
+  togglesRef.current = toggles;
+  const activeSignalRef = useRef<AiSignalResult | null>(lifecycleState.activeSignal);
+  activeSignalRef.current = lifecycleState.activeSignal;
+  const positionDrawingsRef = useRef<ChartPositionDrawing[]>(lifecycleState.positionDrawings);
+  positionDrawingsRef.current = lifecycleState.positionDrawings;
+
+  const pendingCloudActiveRef = useRef<ActiveAnalysisState | null>(null);
+  const cloudActiveDebounceRef = useRef<number | null>(null);
+  const syncedRemoteUidRef = useRef<string | null>(null);
+
+  const flushPendingCloudActiveSave = useCallback(async () => {
+    if (cloudActiveDebounceRef.current !== null) {
+      window.clearTimeout(cloudActiveDebounceRef.current);
+      cloudActiveDebounceRef.current = null;
+    }
+    const uid = journalUidRef.current;
+    const pending = pendingCloudActiveRef.current;
+    if (!uid || !pending) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    pendingCloudActiveRef.current = null;
+    try {
+      await saveActiveAnalysisToFirestore(uid, { ...pending, ownerUid: uid });
+    } catch {
+      pendingCloudActiveRef.current = pending;
+    }
+  }, []);
+
+  const persistActiveAnalysis = useCallback(
+    (params: {
+      signal: AiSignalResult;
+      positionDrawings: ChartPositionDrawing[];
+      overlayConfig: ChartOverlayToggles;
+      immediateCloud?: boolean;
+    }) => {
+      const uid = journalUidRef.current ?? '';
+      const docState = buildActiveAnalysisState({
+        ownerUid: uid,
+        signal: params.signal,
+        positionDrawings: params.positionDrawings,
+        overlayConfig: params.overlayConfig,
+        updatedAtMs: Date.now(),
+      });
+      saveActiveAnalysisLocal(docState);
+      pendingCloudActiveRef.current = docState;
+
+      if (!uid) return;
+
+      if (params.immediateCloud) {
+        if (cloudActiveDebounceRef.current !== null) {
+          window.clearTimeout(cloudActiveDebounceRef.current);
+          cloudActiveDebounceRef.current = null;
+        }
+        void flushPendingCloudActiveSave();
+      } else {
+        if (cloudActiveDebounceRef.current !== null) {
+          window.clearTimeout(cloudActiveDebounceRef.current);
+        }
+        cloudActiveDebounceRef.current = window.setTimeout(() => {
+          cloudActiveDebounceRef.current = null;
+          void flushPendingCloudActiveSave();
+        }, 900);
+      }
+    },
+    [flushPendingCloudActiveSave],
+  );
+
+  // Flush pending cloud active-analysis edits on background/pagehide and retry when returning online
+  useEffect(() => {
+    const onHideOrPageHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void flushPendingCloudActiveSave();
+      }
+    };
+    const onOnlineOrResume = () => {
+      if (document.visibilityState !== 'hidden') {
+        void flushPendingCloudActiveSave();
+      }
+    };
+    document.addEventListener('visibilitychange', onHideOrPageHide);
+    document.addEventListener('visibilitychange', onOnlineOrResume);
+    window.addEventListener('pagehide', flushPendingCloudActiveSave);
+    window.addEventListener('online', onOnlineOrResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onHideOrPageHide);
+      document.removeEventListener('visibilitychange', onOnlineOrResume);
+      window.removeEventListener('pagehide', flushPendingCloudActiveSave);
+      window.removeEventListener('online', onOnlineOrResume);
+    };
+  }, [flushPendingCloudActiveSave]);
+
+  // Restore user's latest Active Analysis from Firestore on auth restore / cross-device login
+  // STRICT: Never runs a new AI analysis and never creates duplicate Trading Journal entries
+  useEffect(() => {
+    if (!journal.authReady) return;
+    const uid = journal.user?.uid ?? null;
+    if (!uid) {
+      syncedRemoteUidRef.current = null;
+      return;
+    }
+    if (syncedRemoteUidRef.current === uid) {
+      return;
+    }
+    syncedRemoteUidRef.current = uid;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remote = await loadActiveAnalysisFromFirestore(uid);
+        if (cancelled) return;
+
+        const currentSignal = activeSignalRef.current;
+        const currentLocal =
+          loadActiveAnalysisLocal() ??
+          (currentSignal
+            ? buildActiveAnalysisState({
+                ownerUid: uid,
+                signal: currentSignal,
+                positionDrawings: positionDrawingsRef.current,
+                overlayConfig: togglesRef.current,
+                updatedAtMs: currentSignal.generatedAt || Date.now(),
+              })
+            : null);
+
+        const { chosen, shouldPushLocalToRemote } = reconcileActiveAnalysisStates({
+          local: currentLocal,
+          remote,
+          currentUid: uid,
+        });
+
+        if (chosen && !cancelled) {
+          const restoredSignal: AiSignalResult = {
+            ...chosen.activeSignal,
+            lifecycleStatus: 'ACTIVE',
+          };
+          const restoredDrawings = reconcileSavedPositionDrawings(
+            chosen.positionDrawings,
+            [restoredSignal],
+          );
+          const restoredToggles = normalizeOverlayConfig(chosen.overlayConfig);
+
+          const needsUiUpdate =
+            !currentSignal ||
+            currentSignal.id !== restoredSignal.id ||
+            (remote && chosen.analysisId === remote.analysisId && chosen.updatedAtMs > (currentLocal?.updatedAtMs ?? 0));
+
+          if (needsUiUpdate) {
+            coordinatorRef.current?.cancelActiveRequest();
+            setSymbol(chosen.symbol);
+            setTimeframe(chosen.timeframe);
+            setToggles(restoredToggles);
+            saveTogglesLocal(restoredToggles);
+
+            setLifecycleState((prev) => {
+              const nextHistory = mergeSignalIntoHistory(
+                prev.signalHistory,
+                restoredSignal,
+              );
+              const nextLifecycle: AnalysisLifecycleState = {
+                activeRequestId: restoredSignal.requestId ?? prev.activeRequestId,
+                analyzing: false,
+                activeSignal: restoredSignal,
+                positionDrawings: restoredDrawings,
+                signalHistory: nextHistory,
+                analysisError: null,
+                analysisErrorMeta: null,
+              };
+              coordinatorRef.current?.syncExternalState(nextLifecycle);
+              savePositionDrawings(restoredDrawings);
+              saveSignalHistory(nextHistory);
+              return nextLifecycle;
+            });
+          }
+
+          saveActiveAnalysisLocal({ ...chosen, ownerUid: uid });
+        }
+
+        if (shouldPushLocalToRemote && chosen && !cancelled) {
+          await saveActiveAnalysisToFirestore(uid, { ...chosen, ownerUid: uid });
+        }
+      } catch {
+        // Keep restored local active analysis intact if network temporarily unavailable
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [journal.authReady, journal.user?.uid]);
+
   useEffect(() => {
     return () => {
+      if (cloudActiveDebounceRef.current !== null) {
+        window.clearTimeout(cloudActiveDebounceRef.current);
+      }
       coordinatorRef.current?.cancelActiveRequest();
     };
   }, []);
@@ -254,10 +534,14 @@ export default function App() {
   const handleToggleOverlay = (key: keyof ChartOverlayToggles) => {
     setToggles((prev) => {
       const next = { ...prev, [key]: !prev[key] };
-      try {
-        localStorage.setItem(CHART_TOGGLES_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
+      saveTogglesLocal(next);
+      if (activeSignalRef.current) {
+        persistActiveAnalysis({
+          signal: activeSignalRef.current,
+          positionDrawings: positionDrawingsRef.current,
+          overlayConfig: next,
+          immediateCloud: false,
+        });
       }
       return next;
     });
@@ -265,35 +549,34 @@ export default function App() {
 
   const handleRunAnalysis = async () => {
     if (!activeMarketData?.available || activeMarketData.candles.length === 0) return;
+    if (coordinatorRef.current?.getState().analyzing) return;
 
     const reqSymbol = symbol;
     const reqTimeframe = timeframe;
 
     // Automatically ensure Position Box overlay is enabled when user triggers analysis
-    setToggles((prev) => {
-      if (prev.positionTool) return prev;
-      const next = { ...prev, positionTool: true };
-      try {
-        localStorage.setItem(CHART_TOGGLES_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
-      }
-      return next;
-    });
+    let effectiveToggles = togglesRef.current;
+    if (!effectiveToggles.positionTool) {
+      effectiveToggles = { ...effectiveToggles, positionTool: true };
+      setToggles(effectiveToggles);
+      saveTogglesLocal(effectiveToggles);
+    }
 
     const prevActiveSignalId = coordinatorRef.current?.getState().activeSignal?.id ?? null;
 
-    const nextState = await coordinatorRef.current!.run(({ requestId, signal: abortSignal }) =>
-      safeFetchJson<AnalyzeApiResponse>('/api/analysis/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol: reqSymbol,
-          timeframe: reqTimeframe,
-          requestId,
+    const nextState = await coordinatorRef.current!.run(
+      ({ requestId, signal: abortSignal }) =>
+        safeFetchJson<AnalyzeApiResponse>('/api/analysis/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: reqSymbol,
+            timeframe: reqTimeframe,
+            requestId,
+          }),
+          signal: abortSignal,
         }),
-        signal: abortSignal,
-      }),
+      { dedupeKey: `${reqSymbol}:${reqTimeframe}` },
     );
 
     if (
@@ -302,6 +585,12 @@ export default function App() {
       !nextState.analysisError &&
       nextState.activeSignal.id !== prevActiveSignalId
     ) {
+      persistActiveAnalysis({
+        signal: nextState.activeSignal,
+        positionDrawings: nextState.positionDrawings,
+        overlayConfig: effectiveToggles,
+        immediateCloud: true,
+      });
       setJournalAlertDismissed(false);
       void journal.recordAnalysisToJournal(nextState.activeSignal);
     }
@@ -367,8 +656,8 @@ export default function App() {
       coordinatorRef.current?.cancelActiveRequest();
     }
     setSymbol(nextSymbol);
-    coordinatorRef.current?.syncExternalState({ analysisError: null });
-    setLifecycleState((prev) => ({ ...prev, analysisError: null }));
+    coordinatorRef.current?.syncExternalState({ analysisError: null, analysisErrorMeta: null });
+    setLifecycleState((prev) => ({ ...prev, analysisError: null, analysisErrorMeta: null }));
     setActiveView('terminal');
   };
 
@@ -384,6 +673,14 @@ export default function App() {
     setLifecycleState(nextState);
     savePositionDrawings(nextState.positionDrawings);
     saveSignalHistory(nextState.signalHistory);
+    if (nextState.activeSignal) {
+      persistActiveAnalysis({
+        signal: nextState.activeSignal,
+        positionDrawings: nextState.positionDrawings,
+        overlayConfig: togglesRef.current,
+        immediateCloud: true,
+      });
+    }
     setActiveView('terminal');
   };
 
@@ -394,6 +691,14 @@ export default function App() {
       );
       coordinatorRef.current?.syncExternalState({ positionDrawings: nextDrawings });
       savePositionDrawings(nextDrawings);
+      if (prev.activeSignal) {
+        persistActiveAnalysis({
+          signal: prev.activeSignal,
+          positionDrawings: nextDrawings,
+          overlayConfig: togglesRef.current,
+          immediateCloud: false,
+        });
+      }
       return { ...prev, positionDrawings: nextDrawings };
     });
   };
@@ -403,6 +708,14 @@ export default function App() {
       const nextDrawings = prev.positionDrawings.filter((d) => d.id !== id);
       coordinatorRef.current?.syncExternalState({ positionDrawings: nextDrawings });
       savePositionDrawings(nextDrawings);
+      if (prev.activeSignal) {
+        persistActiveAnalysis({
+          signal: prev.activeSignal,
+          positionDrawings: nextDrawings,
+          overlayConfig: togglesRef.current,
+          immediateCloud: true,
+        });
+      }
       return { ...prev, positionDrawings: nextDrawings };
     });
   };
@@ -414,8 +727,42 @@ export default function App() {
       );
       coordinatorRef.current?.syncExternalState({ positionDrawings: nextDrawings });
       savePositionDrawings(nextDrawings);
+      if (prev.activeSignal) {
+        persistActiveAnalysis({
+          signal: prev.activeSignal,
+          positionDrawings: nextDrawings,
+          overlayConfig: togglesRef.current,
+          immediateCloud: true,
+        });
+      }
       return { ...prev, positionDrawings: nextDrawings };
     });
+  };
+
+  const handleExplicitSignOut = async () => {
+    await flushPendingCloudActiveSave();
+    await journal.signOut();
+    pendingCloudActiveRef.current = null;
+    syncedRemoteUidRef.current = null;
+    clearActiveAnalysisLocal();
+    clearActiveAnalysisExistsCache();
+    savePositionDrawings([]);
+    try {
+      localStorage.removeItem(SIGNAL_HISTORY_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    const cleared: AnalysisLifecycleState = {
+      activeRequestId: null,
+      analyzing: false,
+      activeSignal: null,
+      positionDrawings: [],
+      signalHistory: [],
+      analysisError: null,
+      analysisErrorMeta: null,
+    };
+    coordinatorRef.current?.syncExternalState(cleared);
+    setLifecycleState(cleared);
   };
 
   const handleClearHistory = () => {
@@ -541,16 +888,30 @@ export default function App() {
                 coordinatorRef.current?.cancelActiveRequest();
               }
               setSymbol(s);
-              coordinatorRef.current?.syncExternalState({ analysisError: null });
-              setLifecycleState((prev) => ({ ...prev, analysisError: null }));
+              coordinatorRef.current?.syncExternalState({
+                analysisError: null,
+                analysisErrorMeta: null,
+              });
+              setLifecycleState((prev) => ({
+                ...prev,
+                analysisError: null,
+                analysisErrorMeta: null,
+              }));
             }}
             onSelectTimeframe={(tf) => {
               if (tf !== timeframe) {
                 coordinatorRef.current?.cancelActiveRequest();
               }
               setTimeframe(tf);
-              coordinatorRef.current?.syncExternalState({ analysisError: null });
-              setLifecycleState((prev) => ({ ...prev, analysisError: null }));
+              coordinatorRef.current?.syncExternalState({
+                analysisError: null,
+                analysisErrorMeta: null,
+              });
+              setLifecycleState((prev) => ({
+                ...prev,
+                analysisError: null,
+                analysisErrorMeta: null,
+              }));
             }}
             onSelectTimezone={handleSelectTimezone}
             onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
@@ -619,7 +980,7 @@ export default function App() {
             onReconcileWithMarket={journal.reconcileWithMarket}
             onRestoreFromJsonBackup={journal.restoreFromJsonBackup}
             onSignIn={journal.signInWithGoogle}
-            onSignOut={journal.signOut}
+            onSignOut={handleExplicitSignOut}
             onLoadSignalInTerminal={handleLoadSignalInTerminal}
           />
         )}

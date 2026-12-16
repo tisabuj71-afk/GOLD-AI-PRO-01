@@ -802,3 +802,57 @@ export interface JournalReconcileApiResponse {
   };
 }
 
+export interface ActiveAnalysisOverlayConfig {
+  ema20: boolean;
+  ema50: boolean;
+  ema200: boolean;
+  rsi: boolean;
+  macd: boolean;
+  volume: boolean;
+  positionTool: boolean;
+  signals: boolean;
+  supportResistance: boolean;
+  fairValueGaps: boolean;
+  orderBlocks: boolean;
+  liquidityZones: boolean;
+}
+
+export interface ActiveAnalysisState {
+  docId: 'current';
+  ownerUid: string;
+  analysisId: string;
+  symbol: MarketSymbol;
+  timeframe: Timeframe;
+  direction: SignalDirection;
+  isHypothetical: boolean;
+  hypotheticalDirection: 'BUY' | 'SELL' | null;
+  setupAvailable: boolean;
+  setupQuality: number;
+  buyScore: number | null;
+  sellScore: number | null;
+  analyzedAtUtcMs: number;
+  analyzedAtIsoUtc: string;
+  riyadhDate: string;
+  riyadhTime: string;
+  marketPriceAtAnalysis: number;
+  entryPrice: number | null;
+  entryZoneLow: number | null;
+  entryZoneHigh: number | null;
+  stopLoss: number | null;
+  tp1: number | null;
+  tp2: number | null;
+  tp3: number | null;
+  riskReward: string;
+  reasons: string[];
+  mtfAlignmentSummary: string;
+  dataProvider: string;
+  snapshotId: string;
+  anchoredCandleTimeSec: number | null;
+  positionAnchorPrice: number | null;
+  activeSignal: AiSignalResult;
+  positionDrawings: ChartPositionDrawing[];
+  overlayConfig: ActiveAnalysisOverlayConfig;
+  updatedAtMs: number;
+}
+
+

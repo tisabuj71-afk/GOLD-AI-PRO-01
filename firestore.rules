@@ -26,6 +26,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isValidServerTimestamp(ts) {
+      return ts is timestamp && ts == request.time;
+    }
+
     function isValidLevelStatus(val) {
       return val in ['PENDING', 'HIT', 'NOT_REACHED', 'INVALIDATED', 'UNKNOWN'];
     }
@@ -118,54 +122,13 @@ service cloud.firestore {
       ];
     }
 
-    function hasAllJournalKeys(data) {
-      let keys = allJournalKeys();
-      return data.keys().hasAll(keys) && data.keys().hasOnly(keys);
-    }
-
     function hasRequiredAndAllowedJournalKeys(data) {
-      let requiredKeys = [
-        'analysisId',
-        'ownerUid',
-        'symbol',
-        'direction',
-        'isHypothetical',
-        'timeframe',
-        'analyzedAtUtcMs',
-        'analyzedAtIsoUtc',
-        'timezone',
-        'riyadhDate',
-        'riyadhTime',
-        'marketPriceAtAnalysis',
-        'riskReward',
-        'setupQuality',
-        'reasons',
-        'explanation',
-        'marketStructure',
-        'dataProvider',
-        'snapshotId',
-        'originalStatus',
-        'entryStatus',
-        'slStatus',
-        'tp1Status',
-        'tp2Status',
-        'tp3Status',
-        'currentStatus',
-        'completed',
-        'events',
-        'lastMonitoredAtMs',
-        'createdAt',
-        'updatedAt'
-      ];
-      return data.keys().hasAll(requiredKeys) && data.keys().hasOnly(allJournalKeys());
+      return data.keys().size() == 58 && data.keys().hasOnly(allJournalKeys());
     }
 
-    function isValidJournalEntry(data, userId, docId) {
+    function isValidJournalEntry(data, docId) {
       return hasRequiredAndAllowedJournalKeys(data) &&
-        isValidId(data.analysisId) &&
         data.analysisId == docId &&
-        data.ownerUid is string &&
-        data.ownerUid == userId &&
         data.ownerUid == request.auth.uid &&
         data.symbol is string &&
         data.symbol.size() >= 3 &&
@@ -173,7 +136,7 @@ service cloud.firestore {
         data.symbol.matches('^[A-Z0-9_]+$') &&
         data.direction in ['BUY', 'SELL', 'WAIT'] &&
         data.isHypothetical is bool &&
-        (!('hypotheticalDirection' in data) || data.hypotheticalDirection == null || data.hypotheticalDirection in ['BUY', 'SELL']) &&
+        (data.hypotheticalDirection == null || data.hypotheticalDirection in ['BUY', 'SELL']) &&
         data.timeframe in ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] &&
         data.analyzedAtUtcMs is number &&
         data.analyzedAtUtcMs > 0 &&
@@ -189,23 +152,23 @@ service cloud.firestore {
         data.riyadhTime.size() == 8 &&
         data.marketPriceAtAnalysis is number &&
         data.marketPriceAtAnalysis > 0 &&
-        (!('entryPrice' in data) || isNullableNumber(data.entryPrice)) &&
-        (!('entryZoneLow' in data) || isNullableNumber(data.entryZoneLow)) &&
-        (!('entryZoneHigh' in data) || isNullableNumber(data.entryZoneHigh)) &&
-        (!('stopLoss' in data) || isNullableNumber(data.stopLoss)) &&
-        (!('tp1' in data) || isNullableNumber(data.tp1)) &&
-        (!('tp2' in data) || isNullableNumber(data.tp2)) &&
-        (!('tp3' in data) || isNullableNumber(data.tp3)) &&
+        (data.entryPrice == null || data.entryPrice is number) &&
+        (data.entryZoneLow == null || data.entryZoneLow is number) &&
+        (data.entryZoneHigh == null || data.entryZoneHigh is number) &&
+        (data.stopLoss == null || data.stopLoss is number) &&
+        (data.tp1 == null || data.tp1 is number) &&
+        (data.tp2 == null || data.tp2 is number) &&
+        (data.tp3 == null || data.tp3 is number) &&
         data.riskReward is string &&
         data.riskReward.size() <= 32 &&
-        (!('riskRewardTp1' in data) || isNullableString(data.riskRewardTp1, 32)) &&
-        (!('riskRewardTp2' in data) || isNullableString(data.riskRewardTp2, 32)) &&
-        (!('riskRewardTp3' in data) || isNullableString(data.riskRewardTp3, 32)) &&
+        (data.riskRewardTp1 == null || (data.riskRewardTp1 is string && data.riskRewardTp1.size() <= 32)) &&
+        (data.riskRewardTp2 == null || (data.riskRewardTp2 is string && data.riskRewardTp2.size() <= 32)) &&
+        (data.riskRewardTp3 == null || (data.riskRewardTp3 is string && data.riskRewardTp3.size() <= 32)) &&
         data.setupQuality is number &&
         data.setupQuality >= 0 &&
         data.setupQuality <= 100 &&
-        (!('buyScore' in data) || isNullableNumber(data.buyScore)) &&
-        (!('sellScore' in data) || isNullableNumber(data.sellScore)) &&
+        (data.buyScore == null || data.buyScore is number) &&
+        (data.sellScore == null || data.sellScore is number) &&
         data.reasons is list &&
         data.reasons.size() <= 15 &&
         (data.reasons.size() == 0 || (data.reasons[0] is string && data.reasons[0].size() <= 600)) &&
@@ -218,41 +181,36 @@ service cloud.firestore {
         data.snapshotId is string &&
         data.snapshotId.size() <= 160 &&
         data.originalStatus in ['BUY_CONFIRMED', 'SELL_CONFIRMED', 'WAIT_HYPOTHETICAL', 'WAIT_NO_SETUP'] &&
-        (!('anchoredCandleTimeSec' in data) || isNullableNumber(data.anchoredCandleTimeSec)) &&
+        (data.anchoredCandleTimeSec == null || data.anchoredCandleTimeSec is number) &&
         isValidLevelStatus(data.entryStatus) &&
-        (!('entryTriggeredAtMs' in data) || isNullableNumber(data.entryTriggeredAtMs)) &&
-        (!('entryTriggerPrice' in data) || isNullableNumber(data.entryTriggerPrice)) &&
+        (data.entryTriggeredAtMs == null || data.entryTriggeredAtMs is number) &&
+        (data.entryTriggerPrice == null || data.entryTriggerPrice is number) &&
         isValidLevelStatus(data.slStatus) &&
-        (!('slHitAtMs' in data) || isNullableNumber(data.slHitAtMs)) &&
-        (!('slHitPrice' in data) || isNullableNumber(data.slHitPrice)) &&
+        (data.slHitAtMs == null || data.slHitAtMs is number) &&
+        (data.slHitPrice == null || data.slHitPrice is number) &&
         isValidLevelStatus(data.tp1Status) &&
-        (!('tp1HitAtMs' in data) || isNullableNumber(data.tp1HitAtMs)) &&
-        (!('tp1HitPrice' in data) || isNullableNumber(data.tp1HitPrice)) &&
+        (data.tp1HitAtMs == null || data.tp1HitAtMs is number) &&
+        (data.tp1HitPrice == null || data.tp1HitPrice is number) &&
         isValidLevelStatus(data.tp2Status) &&
-        (!('tp2HitAtMs' in data) || isNullableNumber(data.tp2HitAtMs)) &&
-        (!('tp2HitPrice' in data) || isNullableNumber(data.tp2HitPrice)) &&
+        (data.tp2HitAtMs == null || data.tp2HitAtMs is number) &&
+        (data.tp2HitPrice == null || data.tp2HitPrice is number) &&
         isValidLevelStatus(data.tp3Status) &&
-        (!('tp3HitAtMs' in data) || isNullableNumber(data.tp3HitAtMs)) &&
-        (!('tp3HitPrice' in data) || isNullableNumber(data.tp3HitPrice)) &&
+        (data.tp3HitAtMs == null || data.tp3HitAtMs is number) &&
+        (data.tp3HitPrice == null || data.tp3HitPrice is number) &&
         isValidCurrentStatus(data.currentStatus) &&
-        (!('ambiguousReason' in data) || isNullableString(data.ambiguousReason, 600)) &&
+        (data.ambiguousReason == null || (data.ambiguousReason is string && data.ambiguousReason.size() <= 600)) &&
         data.completed is bool &&
         data.events is list &&
         data.events.size() >= 1 &&
         data.events.size() <= 25 &&
         data.events[0] is map &&
         data.lastMonitoredAtMs is number &&
-        (!('lastEvaluatedCandleTimeSec' in data) || isNullableNumber(data.lastEvaluatedCandleTimeSec)) &&
-        (!('lastEvaluatedTickTimeSec' in data) || isNullableNumber(data.lastEvaluatedTickTimeSec)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
+        (data.lastEvaluatedCandleTimeSec == null || data.lastEvaluatedCandleTimeSec is number) &&
+        (data.lastEvaluatedTickTimeSec == null || data.lastEvaluatedTickTimeSec is number);
     }
 
-    function isValidJournalUpdate(data, userId, docId) {
-      return isValidId(data.analysisId) &&
-        data.analysisId == docId &&
-        data.ownerUid is string &&
-        data.ownerUid == userId &&
+    function isValidJournalUpdate(data, docId) {
+      return data.analysisId == docId &&
         data.ownerUid == request.auth.uid &&
         isValidLevelStatus(data.entryStatus) &&
         (!('entryTriggeredAtMs' in data) || isNullableNumber(data.entryTriggeredAtMs)) &&
@@ -278,8 +236,7 @@ service cloud.firestore {
         data.events[0] is map &&
         data.lastMonitoredAtMs is number &&
         (!('lastEvaluatedCandleTimeSec' in data) || isNullableNumber(data.lastEvaluatedCandleTimeSec)) &&
-        (!('lastEvaluatedTickTimeSec' in data) || isNullableNumber(data.lastEvaluatedTickTimeSec)) &&
-        data.updatedAt is timestamp;
+        (!('lastEvaluatedTickTimeSec' in data) || isNullableNumber(data.lastEvaluatedTickTimeSec));
     }
 
     function immutableSnapshotUnchanged() {
@@ -333,17 +290,235 @@ service cloud.firestore {
       allow create: if isValidId(userId) &&
         isValidId(analysisId) &&
         isOwner(userId) &&
-        hasAllJournalKeys(incoming()) &&
-        isValidJournalEntry(incoming(), userId, analysisId) &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        isValidJournalEntry(incoming(), analysisId) &&
+        isValidServerTimestamp(incoming().createdAt) &&
+        isValidServerTimestamp(incoming().updatedAt);
       allow update: if isValidId(userId) &&
         isValidId(analysisId) &&
         isOwner(userId) &&
-        isValidJournalUpdate(incoming(), userId, analysisId) &&
+        resource != null &&
+        existing().ownerUid == request.auth.uid &&
+        isValidJournalUpdate(incoming(), analysisId) &&
         isValidMonitoringUpdate() &&
-        incoming().updatedAt == request.time;
+        isValidServerTimestamp(incoming().updatedAt);
       allow delete: if false;
+    }
+
+    function allActiveOverlayKeys() {
+      return [
+        'ema20',
+        'ema50',
+        'ema200',
+        'rsi',
+        'macd',
+        'volume',
+        'positionTool',
+        'signals',
+        'supportResistance',
+        'fairValueGaps',
+        'orderBlocks',
+        'liquidityZones'
+      ];
+    }
+
+    function hasValidActiveOverlayConfig(cfg) {
+      return cfg is map &&
+        cfg.keys().size() == 12 &&
+        cfg.keys().hasOnly(allActiveOverlayKeys()) &&
+        cfg.ema20 is bool &&
+        cfg.ema50 is bool &&
+        cfg.ema200 is bool &&
+        cfg.rsi is bool &&
+        cfg.macd is bool &&
+        cfg.volume is bool &&
+        cfg.positionTool is bool &&
+        cfg.signals is bool &&
+        cfg.supportResistance is bool &&
+        cfg.fairValueGaps is bool &&
+        cfg.orderBlocks is bool &&
+        cfg.liquidityZones is bool;
+    }
+
+    function mutableActiveAnalysisKeys() {
+      return [
+        'analysisId',
+        'symbol',
+        'timeframe',
+        'direction',
+        'isHypothetical',
+        'hypotheticalDirection',
+        'setupAvailable',
+        'setupQuality',
+        'buyScore',
+        'sellScore',
+        'analyzedAtUtcMs',
+        'analyzedAtIsoUtc',
+        'riyadhDate',
+        'riyadhTime',
+        'marketPriceAtAnalysis',
+        'entryPrice',
+        'entryZoneLow',
+        'entryZoneHigh',
+        'stopLoss',
+        'tp1',
+        'tp2',
+        'tp3',
+        'riskReward',
+        'reasons',
+        'mtfAlignmentSummary',
+        'dataProvider',
+        'snapshotId',
+        'anchoredCandleTimeSec',
+        'positionAnchorPrice',
+        'activeSignal',
+        'positionDrawings',
+        'overlayConfig',
+        'updatedAtMs',
+        'updatedAt'
+      ];
+    }
+
+    function allActiveAnalysisKeys() {
+      return [
+        'docId',
+        'ownerUid',
+        'analysisId',
+        'symbol',
+        'timeframe',
+        'direction',
+        'isHypothetical',
+        'hypotheticalDirection',
+        'setupAvailable',
+        'setupQuality',
+        'buyScore',
+        'sellScore',
+        'analyzedAtUtcMs',
+        'analyzedAtIsoUtc',
+        'riyadhDate',
+        'riyadhTime',
+        'marketPriceAtAnalysis',
+        'entryPrice',
+        'entryZoneLow',
+        'entryZoneHigh',
+        'stopLoss',
+        'tp1',
+        'tp2',
+        'tp3',
+        'riskReward',
+        'reasons',
+        'mtfAlignmentSummary',
+        'dataProvider',
+        'snapshotId',
+        'anchoredCandleTimeSec',
+        'positionAnchorPrice',
+        'activeSignal',
+        'positionDrawings',
+        'overlayConfig',
+        'updatedAtMs',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function hasRequiredAndAllowedActiveKeys(data) {
+      return data.keys().size() == 37 && data.keys().hasOnly(allActiveAnalysisKeys());
+    }
+
+    function isValidActiveAnalysis(data, docId) {
+      return hasRequiredAndAllowedActiveKeys(data) &&
+        data.docId == 'current' &&
+        data.docId == docId &&
+        data.ownerUid == request.auth.uid &&
+        isValidId(data.analysisId) &&
+        data.symbol is string &&
+        data.symbol.size() >= 3 &&
+        data.symbol.size() <= 16 &&
+        data.symbol.matches('^[A-Z0-9_]+$') &&
+        data.timeframe in ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1'] &&
+        data.direction in ['BUY', 'SELL', 'WAIT'] &&
+        data.isHypothetical is bool &&
+        (data.hypotheticalDirection == null || data.hypotheticalDirection in ['BUY', 'SELL']) &&
+        data.setupAvailable is bool &&
+        data.setupQuality is number &&
+        data.setupQuality >= 0 &&
+        data.setupQuality <= 100 &&
+        (data.buyScore == null || data.buyScore is number) &&
+        (data.sellScore == null || data.sellScore is number) &&
+        data.analyzedAtUtcMs is number &&
+        data.analyzedAtUtcMs > 0 &&
+        data.analyzedAtIsoUtc is string &&
+        data.analyzedAtIsoUtc.size() >= 10 &&
+        data.analyzedAtIsoUtc.size() <= 40 &&
+        data.riyadhDate is string &&
+        data.riyadhDate.size() == 10 &&
+        data.riyadhTime is string &&
+        data.riyadhTime.size() == 8 &&
+        data.marketPriceAtAnalysis is number &&
+        data.marketPriceAtAnalysis > 0 &&
+        (data.entryPrice == null || data.entryPrice is number) &&
+        (data.entryZoneLow == null || data.entryZoneLow is number) &&
+        (data.entryZoneHigh == null || data.entryZoneHigh is number) &&
+        (data.stopLoss == null || data.stopLoss is number) &&
+        (data.tp1 == null || data.tp1 is number) &&
+        (data.tp2 == null || data.tp2 is number) &&
+        (data.tp3 == null || data.tp3 is number) &&
+        data.riskReward is string &&
+        data.riskReward.size() <= 32 &&
+        data.reasons is list &&
+        data.reasons.size() <= 15 &&
+        (data.reasons.size() == 0 || (data.reasons[0] is string && data.reasons[0].size() <= 600)) &&
+        data.mtfAlignmentSummary is string &&
+        data.mtfAlignmentSummary.size() <= 500 &&
+        data.dataProvider is string &&
+        data.dataProvider.size() <= 100 &&
+        data.snapshotId is string &&
+        data.snapshotId.size() <= 160 &&
+        (data.anchoredCandleTimeSec == null || data.anchoredCandleTimeSec is number) &&
+        (data.positionAnchorPrice == null || data.positionAnchorPrice is number) &&
+        data.activeSignal is map &&
+        data.activeSignal.id == data.analysisId &&
+        data.activeSignal.symbol == data.symbol &&
+        data.activeSignal.timeframe == data.timeframe &&
+        data.activeSignal.signal == data.direction &&
+        data.positionDrawings is list &&
+        data.positionDrawings.size() <= 10 &&
+        (data.positionDrawings.size() == 0 || data.positionDrawings[0] is map) &&
+        hasValidActiveOverlayConfig(data.overlayConfig) &&
+        data.updatedAtMs is number &&
+        data.updatedAtMs > 0;
+    }
+
+    match /users/{userId}/activeAnalysis/{docId} {
+      allow get: if isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'current' &&
+        isOwner(userId) &&
+        (resource == null || existing().ownerUid == request.auth.uid);
+      allow list: if false;
+      allow create: if isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'current' &&
+        isOwner(userId) &&
+        isValidActiveAnalysis(incoming(), docId) &&
+        isValidServerTimestamp(incoming().createdAt) &&
+        isValidServerTimestamp(incoming().updatedAt);
+      allow update: if isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'current' &&
+        isOwner(userId) &&
+        resource != null &&
+        existing().ownerUid == request.auth.uid &&
+        (!('docId' in existing()) || incoming().docId == existing().docId) &&
+        incoming().ownerUid == existing().ownerUid &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(mutableActiveAnalysisKeys()) &&
+        isValidActiveAnalysis(incoming(), docId) &&
+        isValidServerTimestamp(incoming().updatedAt);
+      allow delete: if isValidId(userId) &&
+        isValidId(docId) &&
+        docId == 'current' &&
+        isOwner(userId) &&
+        (resource == null || existing().ownerUid == request.auth.uid);
     }
   }
 }

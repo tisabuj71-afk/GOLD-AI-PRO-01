@@ -598,6 +598,8 @@ export function TerminalView({
             timeframe={timeframe}
             signal={activeSignal}
             liveSpotPrice={unifiedPrice}
+            feedFreshness={freshness}
+            lastMarketUpdateAt={marketData?.lastUpdated ?? diagnostics?.receivedAt ?? null}
             previewDirection={previewDirection}
             onSelectPreviewDirection={setPreviewDirection}
             timezone={timezone}

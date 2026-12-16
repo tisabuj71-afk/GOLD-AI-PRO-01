@@ -935,16 +935,26 @@ export function TradingChart({
       const isNarrow = containerW < 560;
       const lookbackBars = isNarrow ? 55 : 85;
       const futureBars = isNarrow ? 15 : 17;
+      let fromIdx = Math.max(0, total - lookbackBars);
+
+      const anchorTime = activeSignalForChart?.anchoredCandle?.time;
+      if (anchorTime && candles.length > 0) {
+        const anchorIdx = candles.findIndex((c) => c.time >= anchorTime);
+        if (anchorIdx >= 0 && anchorIdx < fromIdx && total - anchorIdx <= 160) {
+          fromIdx = Math.max(0, anchorIdx - 6);
+        }
+      }
+
       if (total > lookbackBars) {
         chartRef.current.timeScale().setVisibleLogicalRange({
-          from: Math.max(0, total - lookbackBars),
+          from: fromIdx,
           to: total + futureBars,
         });
       } else {
         chartRef.current.timeScale().fitContent();
       }
     }
-  }, [candles.length, hasCandles, meta.symbol, timeframe]);
+  }, [activeSignalForChart?.anchoredCandle?.time, candles, hasCandles, meta.symbol, timeframe]);
 
   // Effect 2: Update series data incrementally without recreating chart or resetting zoom/scroll
   const lastSeriesMetaRef = useRef<{

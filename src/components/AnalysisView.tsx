@@ -12,6 +12,8 @@ import {
   formatFreshnessBadge,
   formatPrice,
 } from '../lib/formatters';
+import { computeSignalAgeMeta } from '../lib/activeAnalysisRepository';
+import { classifyAndFormatAnalysisError } from '../lib/analysisController';
 import {
   DEFAULT_TIMEZONE,
   formatDateTimeInTimezone,
@@ -60,6 +62,11 @@ export function AnalysisView({
     activeSignal && activeSignal.symbol === symbol && activeSignal.timeframe === timeframe
       ? activeSignal
       : null;
+
+  const formattedError = analysisError
+    ? classifyAndFormatAnalysisError(undefined, analysisError)
+    : null;
+  const ageMeta = computeSignalAgeMeta(matchingAi);
 
   const signalDiagnostics: SignalDiagnostics | null = matchingAi
     ? matchingAi.diagnostics ?? {
@@ -132,7 +139,7 @@ export function AnalysisView({
         <button
           type="button"
           onClick={onRunAnalysis}
-          disabled={!available}
+          disabled={!available || analyzing}
           aria-busy={analyzing}
           className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#060709] transition-colors hover:bg-[#E5C158] disabled:cursor-not-allowed disabled:bg-[#1A1F2B] disabled:text-[#6B7280]"
         >
@@ -230,30 +237,72 @@ export function AnalysisView({
                 )}
               </div>
 
-              {analyzing ? (
+              {analyzing && !matchingAi ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-8 text-center text-xs text-[#9CA3AF]">
                   <Loader2 className="h-5 w-5 animate-spin text-[#D4AF37]" />
                   <div className="font-mono font-semibold text-[#E5C158]">
                     ANALYZING LIVE SNAPSHOT ({symbol} · {timeframe})
                   </div>
-                  <p>
-                    Previous analysis has been superseded and cleared. Processing synchronized D1–M1 snapshot...
-                  </p>
+                  <p>Processing synchronized D1–M1 snapshot...</p>
                 </div>
-              ) : analysisError && !matchingAi ? (
+              ) : formattedError && !matchingAi ? (
                 <div className="space-y-2 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/10 p-4 text-xs">
                   <div className="font-mono font-bold text-[#FCA5A5]">
-                    {analysisError.toUpperCase().includes('LIVE DATA UNAVAILABLE')
-                      ? 'LIVE DATA UNAVAILABLE'
-                      : 'ANALYSIS FAILED'}
+                    {formattedError.title.toUpperCase()}
                   </div>
-                  <p className="text-[#D1D5DB]">{analysisError}</p>
+                  <p className="text-[#D1D5DB]">{formattedError.message}</p>
                   <p className="text-[11px] text-[#9CA3AF]">
-                    Outdated signal data is intentionally withheld to prevent stale trades.
+                    No new trade signal was generated. Retry once the live condition clears.
                   </p>
                 </div>
               ) : matchingAi ? (
                 <div className="space-y-3 text-xs leading-relaxed">
+                  {analyzing && (
+                    <div className="flex items-center gap-2 rounded-lg border border-[#D4AF37]/40 bg-[#1B1506] px-3 py-2 text-[11px] text-[#FDE68A]">
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E5C158]" />
+                      <span>
+                        Refreshing live snapshot... Existing valid analysis remains active until validation completes.
+                      </span>
+                    </div>
+                  )}
+                  {!analyzing && formattedError && (
+                    <div
+                      role="alert"
+                      className="space-y-1.5 rounded-lg border border-[#EF4444]/45 bg-[#24080C] p-3 text-xs"
+                    >
+                      <div className="font-mono text-[11px] font-bold text-[#FCA5A5]">
+                        {formattedError.title.toUpperCase()}
+                      </div>
+                      <p className="text-[#E5E7EB]">{formattedError.message}</p>
+                      <p className="font-mono text-[10px] text-[#FDE68A]/90">
+                        Previous valid analysis preserved below — not a new live signal.
+                      </p>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#161B24] bg-[#060709] px-3 py-2 font-mono text-[10px] text-[#9CA3AF]">
+                    <span>
+                      Original Analysis:{' '}
+                      {formatDateTimeInTimezone(
+                        matchingAi.snapshotTimestamp ?? matchingAi.generatedAt,
+                        timezone,
+                        true,
+                      )}{' '}
+                      ({getTimezoneDisplayMeta(timezone).shortLabel})
+                      {ageMeta.ageLabel ? ` · ${ageMeta.ageLabel}` : ''}
+                    </span>
+                    <span
+                      className={
+                        matchingAi.dataStatus === 'LIVE'
+                          ? 'font-bold text-[#22C55E]'
+                          : matchingAi.dataStatus === 'DELAYED'
+                            ? 'font-bold text-[#E5C158]'
+                            : 'font-bold text-[#EF4444]'
+                      }
+                    >
+                      Snapshot Data: {matchingAi.dataStatus}
+                      {ageMeta.isOldAnalysis ? ' · OLD ANALYSIS' : ''}
+                    </span>
+                  </div>
                   {typeof matchingAi.buyScore === 'number' &&
                     typeof matchingAi.sellScore === 'number' && (
                       <div className="grid grid-cols-2 gap-4 border-b border-[#161B24] pb-3">

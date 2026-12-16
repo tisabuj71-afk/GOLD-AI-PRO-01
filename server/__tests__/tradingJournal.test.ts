@@ -22,7 +22,9 @@ import {
   mergeJournalRecordProgress,
   parseAndValidateJournalBackup,
   serializeJournalBackup,
+  validateJournalCreatePayload,
 } from '../../src/lib/journalEngine.ts';
+import firebaseRulesPlugin from '@firebase/eslint-plugin-security-rules';
 import { reconcileJournalRecordsWithMarket } from '../journalTracker.ts';
 
 function makeSignal(params: {
@@ -576,6 +578,9 @@ async function runSuite() {
     const root = process.cwd();
     const rules = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf-8');
     assert.ok(rules.includes('request.auth.uid == userId'));
+    assert.ok(rules.includes('email_verified == true'));
+    assert.ok(rules.includes('isValidServerTimestamp'));
+    assert.ok(rules.includes('resource != null'));
     assert.ok(rules.includes('immutableSnapshotUnchanged'));
     assert.ok(rules.includes('levelSequencePreserved'));
     assert.ok(rules.includes('allow delete: if false'));
@@ -746,6 +751,176 @@ async function runSuite() {
       [...mutableKeys].sort(),
       'Serialized monitoring update keys must match firestore.rules mutableKeys exactly',
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Test 16: XAUUSD-M5 & BTCUSD-M5 create payloads + rules expression budget
+  // ---------------------------------------------------------------------------
+  {
+    const uid = 'z4BX1BER7TSlkPf9HX3U3OaGQu73';
+    const scenarios: Array<{
+      id: string;
+      symbol: MarketSymbol;
+      direction: 'BUY' | 'SELL' | 'WAIT';
+      hypotheticalDirection?: 'BUY' | 'SELL' | null;
+      setupAvailable: boolean;
+      spot: number;
+      entry: number;
+      sl: number;
+      tp1: number;
+      tp2: number;
+      tp3: number;
+      expectedOriginalStatus: string;
+    }> = [
+      {
+        id: 'XAUUSD-M5-1797331282691-75jv66',
+        symbol: 'XAUUSD',
+        direction: 'WAIT',
+        hypotheticalDirection: null,
+        setupAvailable: false,
+        spot: 2652.4,
+        entry: 2652.4,
+        sl: 2652.4,
+        tp1: 2652.4,
+        tp2: 2652.4,
+        tp3: 2652.4,
+        expectedOriginalStatus: 'WAIT_NO_SETUP',
+      },
+      {
+        id: 'XAUUSD-M5-1797331282691-75jv66',
+        symbol: 'XAUUSD',
+        direction: 'WAIT',
+        hypotheticalDirection: 'BUY',
+        setupAvailable: true,
+        spot: 2652.4,
+        entry: 2648.0,
+        sl: 2641.5,
+        tp1: 2657.0,
+        tp2: 2663.0,
+        tp3: 2670.0,
+        expectedOriginalStatus: 'WAIT_HYPOTHETICAL',
+      },
+      {
+        id: 'XAUUSD-M5-1797331282691-75jv66',
+        symbol: 'XAUUSD',
+        direction: 'BUY',
+        setupAvailable: true,
+        spot: 2652.4,
+        entry: 2652.4,
+        sl: 2645.0,
+        tp1: 2660.0,
+        tp2: 2667.0,
+        tp3: 2675.0,
+        expectedOriginalStatus: 'BUY_CONFIRMED',
+      },
+      {
+        id: 'BTCUSD-M5-1797330743792-u5ctw7',
+        symbol: 'BTCUSD',
+        direction: 'SELL',
+        setupAvailable: true,
+        spot: 96420,
+        entry: 96500,
+        sl: 96950,
+        tp1: 95900,
+        tp2: 95400,
+        tp3: 94800,
+        expectedOriginalStatus: 'SELL_CONFIRMED',
+      },
+    ];
+
+    for (const s of scenarios) {
+      const sig = makeSignal({
+        id: s.id,
+        symbol: s.symbol,
+        timeframe: 'M5',
+        direction: s.direction,
+        hypotheticalDirection: s.hypotheticalDirection,
+        setupAvailable: s.setupAvailable,
+        analyzedAtUtcMs: 1797331282691,
+        spot: s.spot,
+        entry: s.entry,
+        sl: s.sl,
+        tp1: s.tp1,
+        tp2: s.tp2,
+        tp3: s.tp3,
+      });
+      const rec = createJournalRecordFromAnalysis(sig, uid);
+      assert.equal(rec.originalStatus, s.expectedOriginalStatus);
+      const createFields = buildJournalCreateFields(rec, uid);
+      const res = validateJournalCreatePayload(createFields, uid, s.id);
+      assert.equal(
+        res.valid,
+        true,
+        `Payload validation failed for ${s.id} (${s.expectedOriginalStatus}): ${res.errors.join(', ')}`,
+      );
+    }
+
+    // Verify firestore.rules expanded expression budget stays comfortably below Firestore's 1,000 limit
+    const root = process.cwd();
+    const rulesText = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf-8');
+    const parsed = firebaseRulesPlugin.parser.parseForESLint(rulesText, {
+      filePath: 'firestore.rules',
+    });
+    const tree = (parsed.services as { tree: any }).tree;
+    const fns = new Map<string, any>();
+    const perms: any[] = [];
+    const walk = (n: any) => {
+      if (!n) return;
+      if (n.constructor?.name === 'FunctionDeclarationContext') {
+        const sig = n.children?.find((c: any) => c.constructor?.name === 'FunctionSignatureContext');
+        const fnName =
+          sig?.children?.find((c: any) => c.constructor?.name === 'LocalFunctionIdContext')?.getText() ??
+          n.children?.find((c: any) => c.constructor?.name === 'LocalFunctionIdContext')?.getText();
+        if (fnName) fns.set(fnName, n);
+      } else if (n.constructor?.name === 'PermissionDeclarationContext') {
+        perms.push(n);
+      }
+      if (n.children) n.children.forEach(walk);
+    };
+    walk(tree);
+    const REAL_EXPR = new Set([
+      'LogicalAndExpressionContext',
+      'LogicalOrExpressionContext',
+      'EqualityExpressionContext',
+      'RelationalExpressionContext',
+      'AdditiveExpressionContext',
+      'NotExpressionContext',
+      'ExprIsTypeIdExpressionContext',
+      'ExprInExpressionContext',
+      'MemberFunctionCallSimpleExpressionContext',
+      'IdMemberFunctionCallSimpleExpressionContext',
+      'FunctionCallSimpleExpressionContext',
+      'MemberLookupSimpleExpressionContext',
+      'ListLookupSimpleExpressionContext',
+      'ListSimpleExpressionContext',
+      'LiteralContext',
+      'VariableSimpleExpressionContext',
+    ]);
+    const countReal = (n: any, depth = 0): number => {
+      if (!n || depth > 25) return 0;
+      const cname = n.constructor?.name || '';
+      let c = REAL_EXPR.has(cname) ? 1 : 0;
+      if (cname === 'FunctionCallSimpleExpressionContext') {
+        const fnName = n.children?.[0]?.getText?.();
+        if (fnName && fns.has(fnName)) {
+          c += countReal(
+            fns.get(fnName).children?.find((x: any) => x.constructor?.name === 'FunctionBodyContext'),
+            depth + 1,
+          );
+        }
+      }
+      if (n.children) {
+        for (const ch of n.children) c += countReal(ch, depth);
+      }
+      return c;
+    };
+    for (const p of perms) {
+      const exprCount = countReal(p);
+      assert.ok(
+        exprCount <= 820,
+        `Firestore rule permission "${p.getText().slice(0, 40)}" expanded to ${exprCount} AST expressions (must stay <= 820 for safe Firestore VM headroom)`,
+      );
+    }
   }
 
   console.log('ALL TRADING JOURNAL & PERFORMANCE TRACKER TESTS PASSED!');

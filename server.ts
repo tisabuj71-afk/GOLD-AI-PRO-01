@@ -328,13 +328,19 @@ async function startServer() {
       }
 
       if (!result.ok) {
+        const code = result.error?.code;
         const status =
-          result.error?.code === 'RATE_LIMIT'
+          code === 'RATE_LIMIT' || code === 'QUOTA_EXCEEDED'
             ? 429
-            : result.error?.code === 'MISSING_API_KEY' ||
-                result.error?.code === 'MISSING_GEMINI_KEY'
+            : code === 'AI_BUSY' ||
+                code === 'NETWORK_ERROR' ||
+                code === 'STALE_MARKET_DATA' ||
+                code === 'MISSING_API_KEY' ||
+                code === 'MISSING_GEMINI_KEY'
               ? 503
-              : 500;
+              : code === 'AI_AUTH_ERROR'
+                ? 403
+                : 500;
         res.status(status).json(result);
         return;
       }

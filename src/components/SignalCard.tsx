@@ -15,11 +15,14 @@ import {
 import type {
   AiSignalResult,
   DirectionalScenario,
+  FreshnessStatus,
   MarketMeta,
   SignalDiagnostics,
   Timeframe,
   TimeframeConfirmationDetail,
 } from '../shared/types';
+import { computeSignalAgeMeta } from '../lib/activeAnalysisRepository';
+import { classifyAndFormatAnalysisError } from '../lib/analysisController';
 import { formatPrice, formatTargetRiskReward } from '../lib/formatters';
 import {
   MIN_HYPOTHETICAL_QUALITY_SCORE,
@@ -36,6 +39,8 @@ interface SignalCardProps {
   timeframe: Timeframe;
   signal: AiSignalResult | null;
   liveSpotPrice?: number | null;
+  feedFreshness?: FreshnessStatus;
+  lastMarketUpdateAt?: number | null;
   previewDirection?: 'BUY' | 'SELL' | null;
   onSelectPreviewDirection?: (dir: 'BUY' | 'SELL') => void;
   timezone?: string;
@@ -263,6 +268,8 @@ export function SignalCard({
   timeframe,
   signal,
   liveSpotPrice = null,
+  feedFreshness = 'LIVE',
+  lastMarketUpdateAt = null,
   previewDirection,
   onSelectPreviewDirection,
   timezone = DEFAULT_TIMEZONE,
@@ -276,11 +283,23 @@ export function SignalCard({
   const [panelOpen, setPanelOpen] = useState(true);
   const [showTransparencyDrawer, setShowTransparencyDrawer] = useState(false);
   const [showScoringBreakdown, setShowScoringBreakdown] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const activeSignal =
     signal && signal.symbol === meta.symbol && signal.timeframe === timeframe
       ? signal
       : null;
+
+  const formattedError = analysisError
+    ? classifyAndFormatAnalysisError(undefined, analysisError)
+    : null;
+
+  const ageMeta = computeSignalAgeMeta(activeSignal, nowMs);
 
   const isWaitSignal = activeSignal?.signal === 'WAIT';
   const chartHypotheticalDir: 'BUY' | 'SELL' | null =
@@ -374,7 +393,7 @@ export function SignalCard({
           <button
             type="button"
             onClick={onRunAnalysis}
-            disabled={!canAnalyze}
+            disabled={!canAnalyze || analyzing}
             aria-busy={analyzing}
             className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-[#D4AF37]/45 bg-[#D4AF37]/12 px-2.5 py-1 text-[11px] font-semibold text-[#E5C158] transition-colors hover:bg-[#D4AF37]/20 disabled:cursor-not-allowed disabled:border-[#1E2430] disabled:bg-transparent disabled:text-[#6B7280]"
           >
@@ -429,7 +448,7 @@ export function SignalCard({
                 </p>
               </div>
             </div>
-          ) : analyzing ? (
+          ) : analyzing && !activeSignal ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 py-14 text-center">
               <Loader2 className="h-7 w-7 animate-spin text-[#D4AF37]" />
               <div className="space-y-1.5">
@@ -440,31 +459,27 @@ export function SignalCard({
                   Evaluating Independent BUY &amp; SELL Setups
                 </p>
                 <p className="max-w-xs text-xs leading-relaxed text-[#9CA3AF]">
-                  Previous signal cleared. Computing D1–M1 bias, Liquidity, OB/FVG, and M15/M5/M1 confirmation gates.
+                  Computing D1–M1 bias, Liquidity, OB/FVG, and M15/M5/M1 confirmation gates.
                 </p>
               </div>
             </div>
-          ) : analysisError && !activeSignal ? (
+          ) : formattedError && !activeSignal ? (
             <div className="flex flex-1 flex-col justify-between gap-4 py-5">
               <div className="space-y-2.5 text-xs">
                 <div className="flex items-center gap-2 font-mono text-sm font-bold text-[#FCA5A5]">
                   <AlertCircle className="h-4 w-4 shrink-0 text-[#EF4444]" />
-                  <span>
-                    {analysisError.toUpperCase().includes('LIVE DATA UNAVAILABLE')
-                      ? 'LIVE DATA UNAVAILABLE'
-                      : 'ANALYSIS FAILED'}
-                  </span>
+                  <span>{formattedError.title.toUpperCase()}</span>
                 </div>
-                <p className="leading-relaxed text-[#E5E7EB]">{analysisError}</p>
+                <p className="leading-relaxed text-[#E5E7EB]">{formattedError.message}</p>
                 <p className="text-[11px] text-[#9CA3AF]">
-                  Previous signals are marked SUPERSEDED and intentionally not restored as current.
+                  No new trade signal was generated. Fix the condition above or retry when live verification succeeds.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={onRunAnalysis}
-                disabled={!canAnalyze}
-                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#060709] transition-colors hover:bg-[#E5C158]"
+                disabled={!canAnalyze || analyzing}
+                className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#060709] transition-colors hover:bg-[#E5C158] disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Retry Live Analysis
@@ -484,8 +499,8 @@ export function SignalCard({
               <button
                 type="button"
                 onClick={onRunAnalysis}
-                disabled={!canAnalyze}
-                className="mt-1 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-gradient-to-b from-[#F0CF6B] to-[#C89B2B] px-4 py-2 text-xs font-extrabold text-[#060709] shadow-[0_0_16px_rgba(212,175,55,0.24)] transition-all hover:brightness-110"
+                disabled={!canAnalyze || analyzing}
+                className="mt-1 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-gradient-to-b from-[#F0CF6B] to-[#C89B2B] px-4 py-2 text-xs font-extrabold text-[#060709] shadow-[0_0_16px_rgba(212,175,55,0.24)] transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Run AI Analysis
@@ -493,6 +508,43 @@ export function SignalCard({
             </div>
           ) : (
             <div className="divide-y divide-[#1A1F2B]">
+              {analyzing && (
+                <div className="mt-3 flex items-center gap-2 rounded-lg border border-[#D4AF37]/40 bg-[#1B1506] px-3 py-2 text-[11px] text-[#FDE68A]">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#E5C158]" />
+                  <span>
+                    Updating live snapshot... Preserving your active valid signal until validation completes.
+                  </span>
+                </div>
+              )}
+
+              {!analyzing && formattedError && (
+                <div
+                  role="alert"
+                  className="mt-3 space-y-1.5 rounded-lg border border-[#EF4444]/45 bg-[#24080C] px-3 py-2.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold text-[#FCA5A5]">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#EF4444]" />
+                      <span>{formattedError.title.toUpperCase()}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onRunAnalysis}
+                      disabled={!canAnalyze || analyzing}
+                      className="rounded border border-[#D4AF37]/45 bg-[#D4AF37]/15 px-2 py-0.5 font-mono text-[10px] font-bold text-[#E5C158] hover:bg-[#D4AF37]/25 disabled:opacity-50"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[#E5E7EB]">
+                    {formattedError.message}
+                  </p>
+                  <p className="font-mono text-[10px] text-[#FDE68A]/90">
+                    Previous valid analysis preserved below — not a new live signal.
+                  </p>
+                </div>
+              )}
+
               {/* 1. Reference Verdict Banner + Setup Quality SVG Ring Gauge */}
               <div className="pt-3.5">
                 {activeSignal.signal === 'BUY' ? (
@@ -537,25 +589,61 @@ export function SignalCard({
                 />
               </div>
 
-              {/* 2. Centered Market Price */}
+              {/* 2. Centered Market Price + Stale/Old Analysis & Live Feed Status */}
               <div className="py-3 text-center">
-                <div className="text-xs font-medium text-[#D1D5DB]">Market Price</div>
+                <div className="flex items-center justify-center gap-2 text-xs font-medium text-[#D1D5DB]">
+                  <span>Current Market Price</span>
+                  <span
+                    className={`font-mono text-[10px] font-bold ${
+                      feedFreshness === 'LIVE'
+                        ? 'text-[#22C55E]'
+                        : feedFreshness === 'DELAYED'
+                          ? 'text-[#E5C158]'
+                          : 'text-[#EF4444]'
+                    }`}
+                  >
+                    · {feedFreshness}
+                  </span>
+                </div>
                 <div className="mt-1 font-mono text-2xl font-extrabold tracking-tight text-[#F9FAFB] tabular-nums">
                   {formatPrice(resolvedCurrentPrice, meta.symbol)}
                 </div>
-                <div className="mt-1 flex flex-wrap items-center justify-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[#9CA3AF] tabular-nums">
-                  {analyzedPrice !== null && (
-                    <span>Snapshot: {formatPrice(analyzedPrice, meta.symbol)}</span>
+
+                {(ageMeta.isOldAnalysis || Boolean(formattedError)) && (
+                  <div className="mt-1.5 inline-flex items-center gap-1.5 rounded border border-[#F59E0B]/45 bg-[#F59E0B]/10 px-2 py-0.5 font-mono text-[10px] font-bold text-[#FDE68A]">
+                    <Clock className="h-3 w-3 text-[#F59E0B]" />
+                    <span>
+                      {ageMeta.isOldAnalysis ? 'OLD ANALYSIS' : 'PREVIOUS VALID ANALYSIS'}
+                      {ageMeta.ageLabel ? ` · ${ageMeta.ageLabel}` : ''} · Snapshot:{' '}
+                      {activeSignal.dataStatus}
+                    </span>
+                  </div>
+                )}
+
+                <div className="mt-1.5 flex flex-col items-center gap-0.5 font-mono text-[10px] text-[#9CA3AF] tabular-nums">
+                  <div className="flex flex-wrap items-center justify-center gap-x-2">
+                    {analyzedPrice !== null && (
+                      <span>Analyzed Price: {formatPrice(analyzedPrice, meta.symbol)}</span>
+                    )}
+                    <span className="inline-flex items-center gap-1">
+                      <Clock className="h-2.5 w-2.5" />
+                      Original Analysis:{' '}
+                      {formatDateTimeInTimezone(
+                        activeSignal.snapshotTimestamp ?? activeSignal.generatedAt,
+                        timezone,
+                        true,
+                      )}{' '}
+                      ({getTimezoneDisplayMeta(timezone).shortLabel}) · Snapshot Data:{' '}
+                      {activeSignal.dataStatus}
+                    </span>
+                  </div>
+                  {lastMarketUpdateAt && (
+                    <div>
+                      Last Market Update:{' '}
+                      {formatDateTimeInTimezone(lastMarketUpdateAt, timezone, true)} (
+                      {getTimezoneDisplayMeta(timezone).shortLabel})
+                    </div>
                   )}
-                  <span className="inline-flex items-center gap-1">
-                    <Clock className="h-2.5 w-2.5" />
-                    {formatDateTimeInTimezone(
-                      activeSignal.snapshotTimestamp ?? activeSignal.generatedAt,
-                      timezone,
-                      true,
-                    )}{' '}
-                    ({getTimezoneDisplayMeta(timezone).shortLabel})
-                  </span>
                 </div>
               </div>
 

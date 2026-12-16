@@ -9,6 +9,8 @@ import type {
 } from '../../src/shared/types.ts';
 import {
   AnalysisRequestCoordinator,
+  classifyAndFormatAnalysisError,
+  validateCompletedAnalysisResult,
   type AnalysisLifecycleState,
 } from '../../src/lib/analysisController.ts';
 import {
@@ -17,6 +19,15 @@ import {
   resolveDrawingXSpan,
   TIMEFRAME_SECONDS,
 } from '../../src/lib/positionTool.ts';
+import {
+  callGeminiAnalysisWithRetry,
+  classifyAiError,
+  clearAiModelCooldowns,
+  computeBackoffDelayMs,
+  isVerifiedAnalysisModel,
+  resolveConfiguredAnalysisModels,
+  validateParsedAiNarrative,
+} from '../aiAnalyzer.ts';
 import {
   buildConfirmationDetails,
   computeDeterministicSnapshotId,
@@ -294,12 +305,24 @@ async function runSuite() {
 
     const duringBuyToSellCount = snapshots.length;
     await coord.run(async ({ requestId }) => {
-      // During analyzing: previous signal and drawings MUST already be cleared
+      // During analyzing: previous valid BUY signal and chart drawings MUST remain preserved and NOT SUPERSEDED!
       const mid = coord.getState();
       assert.equal(mid.analyzing, true);
-      assert.equal(mid.activeSignal, null, 'Previous BUY signal must clear immediately when Analyze starts');
-      assert.equal(mid.positionDrawings.length, 0, 'Previous BUY box must clear immediately when Analyze starts');
-      assert.equal(mid.signalHistory[0].lifecycleStatus, 'SUPERSEDED');
+      assert.equal(
+        mid.activeSignal?.id,
+        'sig-buy-1',
+        'Previous BUY signal must NOT be cleared merely because a new analysis started',
+      );
+      assert.equal(
+        mid.positionDrawings.length,
+        1,
+        'Previous BUY position drawing must remain intact while new analysis is running',
+      );
+      assert.equal(
+        mid.signalHistory[0].lifecycleStatus,
+        'ACTIVE',
+        'Previous BUY signal must NEVER be marked SUPERSEDED before the new analysis succeeds',
+      );
       return {
         ok: true,
         data: { ok: true, analysis: { ...sigSell1, requestId } },
@@ -464,50 +487,182 @@ async function runSuite() {
   }
 
   // ---------------------------------------------------------------------------
-  // Scenario 7: Failed analysis after previous successful analysis -> no restoration!
+  // Scenario 7: Failure handling preserves previous valid analysis, levels, and drawings
   // ---------------------------------------------------------------------------
   {
     const coord = new AnalysisRequestCoordinator(emptyState());
     const initialBuy = makeTestSignal({
-      id: 'initial-buy',
+      id: 'initial-buy-preserved',
       signal: 'BUY',
       buyScore: 81,
       sellScore: 29,
       anchorTime: baseCandleTime,
+      anchorPrice: 3000,
     });
     await coord.run(async ({ requestId }) => ({
       ok: true,
       data: { ok: true, analysis: { ...initialBuy, requestId } },
     }));
-    assert.equal(coord.getState().activeSignal?.id, 'initial-buy');
-    assert.equal(coord.getState().positionDrawings.length, 1);
 
-    // Next analysis fails with LIVE DATA UNAVAILABLE
-    await coord.run(async (): Promise<{ ok: boolean; data: AnalyzeApiResponse | null }> => ({
-      ok: false,
-      data: {
-        ok: false,
-        error: {
-          code: 'NO_DATA',
-          message: 'Twelve Data feed temporarily offline.',
-        },
-      },
+    // Simulate user-adjusted chart position drawing on the existing valid BUY analysis
+    const adjustedDrawings = coord.getState().positionDrawings.map((d) => ({
+      ...d,
+      stopLoss: 2985,
+      manuallyAdjusted: true,
     }));
+    coord.syncExternalState({ positionDrawings: adjustedDrawings });
 
-    const failedState = coord.getState();
-    assert.equal(failedState.analyzing, false);
-    assert.equal(failedState.activeSignal, null, 'Failed analysis must leave activeSignal null (never restore old BUY)');
-    assert.equal(failedState.positionDrawings.length, 0, 'Failed analysis must leave 0 position drawings on chart');
-    assert.ok(failedState.analysisError?.includes('LIVE DATA UNAVAILABLE'));
-    assert.equal(failedState.signalHistory[0].id, 'initial-buy');
-    assert.equal(failedState.signalHistory[0].lifecycleStatus, 'SUPERSEDED');
+    const failureCases: Array<{
+      code: string;
+      message: string;
+      expectedCategory: string;
+      expectedTitle: string;
+    }> = [
+      {
+        code: 'AI_BUSY',
+        message: 'Model experiencing high demand (503 UNAVAILABLE)',
+        expectedCategory: 'AI_BUSY',
+        expectedTitle: 'AI Model Temporarily Busy',
+      },
+      {
+        code: 'QUOTA_EXCEEDED',
+        message: 'Daily quota exceeded for project.',
+        expectedCategory: 'QUOTA_EXCEEDED',
+        expectedTitle: 'Daily Quota Exceeded',
+      },
+      {
+        code: 'RATE_LIMIT',
+        message: 'API rate limit (429 TOO MANY REQUESTS)',
+        expectedCategory: 'RATE_LIMIT',
+        expectedTitle: 'API Rate Limit',
+      },
+      {
+        code: 'NETWORK_ERROR',
+        message: 'Network connection failure (ECONNRESET)',
+        expectedCategory: 'NETWORK_ERROR',
+        expectedTitle: 'Network Connection Failure',
+      },
+      {
+        code: 'STALE_MARKET_DATA',
+        message: 'Invalid or stale market data — primary M15 candle is stale.',
+        expectedCategory: 'STALE_MARKET_DATA',
+        expectedTitle: 'Invalid or Stale Market Data',
+      },
+    ];
 
-    // Reconciling persisted drawings against SUPERSEDED-only history must return 0 active drawings
-    const reconciled = reconcileSavedPositionDrawings(
-      replacePositionDrawingsForSignal(initialBuy),
-      failedState.signalHistory.filter((s) => s.lifecycleStatus === 'ACTIVE'),
+    for (const tc of failureCases) {
+      await coord.run(
+        async (): Promise<{ ok: boolean; data: AnalyzeApiResponse | null }> => {
+          // Even mid-flight, initialBuy must stay ACTIVE and un-superseded
+          assert.equal(coord.getState().signalHistory[0].lifecycleStatus, 'ACTIVE');
+          return {
+            ok: false,
+            data: {
+              ok: false,
+              error: { code: tc.code, message: tc.message },
+            },
+          };
+        },
+        { dedupeKey: 'XAUUSD:M15' },
+      );
+
+      const failedState = coord.getState();
+      assert.equal(failedState.analyzing, false);
+      assert.equal(
+        failedState.activeSignal?.id,
+        'initial-buy-preserved',
+        `${tc.code} failure MUST preserve previous valid BUY analysis`,
+      );
+      assert.equal(failedState.activeSignal?.entryZone.optimal, 3000);
+      assert.equal(failedState.activeSignal?.stopLoss, 2988);
+      assert.equal(failedState.activeSignal?.takeProfits.tp1, 3018);
+      assert.equal(failedState.activeSignal?.takeProfits.tp2, 3028);
+      assert.equal(failedState.activeSignal?.takeProfits.tp3, 3040);
+      assert.equal(
+        failedState.activeSignal?.lifecycleStatus,
+        'ACTIVE',
+        `${tc.code} failure MUST NOT mark previous valid analysis as SUPERSEDED`,
+      );
+      assert.equal(failedState.positionDrawings.length, 1);
+      assert.equal(
+        failedState.positionDrawings[0].stopLoss,
+        2985,
+        `${tc.code} failure MUST NOT reset or delete user-adjusted chart position drawings`,
+      );
+      assert.equal(failedState.positionDrawings[0].manuallyAdjusted, true);
+      assert.equal(failedState.analysisErrorMeta?.category, tc.expectedCategory);
+      assert.equal(failedState.analysisErrorMeta?.title, tc.expectedTitle);
+      assert.ok(failedState.analysisError?.includes(tc.expectedTitle));
+    }
+
+    // Even a rejected fetch (network throw) must preserve the active signal and surface NETWORK_ERROR
+    await coord.run(async () => {
+      throw new Error('Failed to fetch');
+    });
+    assert.equal(coord.getState().activeSignal?.id, 'initial-buy-preserved');
+    assert.equal(coord.getState().analysisErrorMeta?.category, 'NETWORK_ERROR');
+    assert.equal(coord.getState().positionDrawings[0].stopLoss, 2985);
+
+    // A completed response with STALE data or broken geometry MUST NOT supersede initialBuy
+    const staleResult = makeTestSignal({
+      id: 'stale-sell-rejected',
+      signal: 'SELL',
+      buyScore: 20,
+      sellScore: 88,
+      anchorTime: baseCandleTime + 900,
+    });
+    staleResult.dataStatus = 'STALE';
+    assert.equal(validateCompletedAnalysisResult(staleResult).valid, false);
+
+    await coord.run(async ({ requestId }) => ({
+      ok: true,
+      data: { ok: true, analysis: { ...staleResult, requestId } },
+    }));
+    assert.equal(
+      coord.getState().activeSignal?.id,
+      'initial-buy-preserved',
+      'STALE analysis response must never supersede valid active analysis',
     );
-    assert.equal(reconciled.length, 0);
+    assert.equal(coord.getState().signalHistory[0].lifecycleStatus, 'ACTIVE');
+    assert.equal(coord.getState().analysisErrorMeta?.category, 'STALE_MARKET_DATA');
+
+    const invalidGeometryResult = makeTestSignal({
+      id: 'bad-geometry-buy',
+      signal: 'BUY',
+      buyScore: 85,
+      sellScore: 20,
+      anchorTime: baseCandleTime + 1800,
+    });
+    invalidGeometryResult.stopLoss = invalidGeometryResult.entryZone.optimal + 50; // invalid SL above BUY entry
+    assert.equal(validateCompletedAnalysisResult(invalidGeometryResult).valid, false);
+    await coord.run(async ({ requestId }) => ({
+      ok: true,
+      data: { ok: true, analysis: { ...invalidGeometryResult, requestId } },
+    }));
+    assert.equal(coord.getState().activeSignal?.id, 'initial-buy-preserved');
+    assert.equal(coord.getState().signalHistory[0].lifecycleStatus, 'ACTIVE');
+
+    // Distinct error categorization check across all 5 categories
+    assert.equal(
+      classifyAndFormatAnalysisError('AI_BUSY', '503 high demand').title,
+      'AI Model Temporarily Busy',
+    );
+    assert.equal(
+      classifyAndFormatAnalysisError('QUOTA_EXCEEDED', 'Daily quota exceeded').title,
+      'Daily Quota Exceeded',
+    );
+    assert.equal(
+      classifyAndFormatAnalysisError('RATE_LIMIT', '429 rate limit').title,
+      'API Rate Limit',
+    );
+    assert.equal(
+      classifyAndFormatAnalysisError('NETWORK_ERROR', 'ECONNRESET').title,
+      'Network Connection Failure',
+    );
+    assert.equal(
+      classifyAndFormatAnalysisError('STALE_MARKET_DATA', 'Stale candle').title,
+      'Invalid or Stale Market Data',
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -695,6 +850,306 @@ async function runSuite() {
     assert.equal(runWithM1Conflict.buy.confirmed, false, 'Opposing M1 entry timing must block BUY confirmation');
     assert.equal(runWithM1Conflict.decision.signal, 'WAIT');
     assert.equal(runWithM1Conflict.confirmationDetails.m1.status, 'CONFLICT');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scenario 10: Duplicate Analyze deduplication & late failed response isolation
+  // ---------------------------------------------------------------------------
+  {
+    const coord = new AnalysisRequestCoordinator(emptyState());
+    let serverCallCount = 0;
+    let releaseFirst!: () => void;
+
+    const validSell = makeTestSignal({
+      id: 'dedupe-valid-sell',
+      signal: 'SELL',
+      buyScore: 25,
+      sellScore: 84,
+      anchorTime: baseCandleTime,
+    });
+
+    const p1 = coord.run(
+      ({ requestId }) =>
+        new Promise((resolve) => {
+          serverCallCount += 1;
+          releaseFirst = () =>
+            resolve({
+              ok: true,
+              data: { ok: true, analysis: { ...validSell, requestId } },
+            });
+        }),
+      { dedupeKey: 'XAUUSD:M15' },
+    );
+
+    // Duplicate click on the exact same symbol/timeframe while in-flight
+    const p2 = coord.run(
+      async ({ requestId }) => {
+        serverCallCount += 1;
+        return {
+          ok: true,
+          data: { ok: true, analysis: { ...validSell, requestId } },
+        };
+      },
+      { dedupeKey: 'XAUUSD:M15' },
+    );
+
+    assert.equal(serverCallCount, 1, 'Duplicate in-flight Analyze click must be deduplicated');
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.activeSignal?.id, 'dedupe-valid-sell');
+    assert.equal(r2.activeSignal?.id, 'dedupe-valid-sell');
+
+    // Now test stale failed response arriving after a newer request succeeded
+    let rejectOld!: () => void;
+    let resolveNew!: () => void;
+    const newerBuy = makeTestSignal({
+      id: 'newer-winning-buy',
+      signal: 'BUY',
+      buyScore: 87,
+      sellScore: 20,
+      anchorTime: baseCandleTime + 900,
+    });
+
+    const staleFailPromise = coord.run(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectOld = () => reject(new Error('Late network timeout'));
+        }),
+      { dedupeKey: 'XAUUSD:M15' },
+    );
+    const newerWinPromise = coord.run(
+      ({ requestId }) =>
+        new Promise((resolve) => {
+          resolveNew = () =>
+            resolve({
+              ok: true,
+              data: { ok: true, analysis: { ...newerBuy, requestId } },
+            });
+        }),
+      { dedupeKey: 'BTCUSD:M5' },
+    );
+
+    resolveNew();
+    await newerWinPromise;
+    assert.equal(coord.getState().activeSignal?.id, 'newer-winning-buy');
+
+    rejectOld();
+    await staleFailPromise;
+    assert.equal(
+      coord.getState().activeSignal?.id,
+      'newer-winning-buy',
+      'Late failed response from superseded request must never overwrite newer success',
+    );
+    assert.equal(coord.getState().analysisError, null);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Scenario 11: Server Gemini retry/backoff, verified-model fallback, quota & timeout checks
+  // ---------------------------------------------------------------------------
+  {
+    clearAiModelCooldowns();
+    const validAiJson = JSON.stringify({
+      marketStructure: 'Bullish BOS above H1 swing high.',
+      liquidityNote: 'SSL swept below M15 equal lows.',
+      priceActionNote: 'Clean displacement into bullish FVG.',
+      explanation: 'D1/H4/H1 aligned bullish with M15/M5/M1 confirmation.',
+      conflictExplanation: 'No major conflicts.',
+      buyTriggerCondition: 'Hold above H1 demand and break M5 structure.',
+      sellTriggerCondition: 'Close below D1/H4 protected low.',
+    });
+
+    // 11a. Verified model filtering never switches silently to unverified or paid-only models
+    assert.equal(isVerifiedAnalysisModel('gemini-4-hydrogen'), true);
+    assert.equal(isVerifiedAnalysisModel('gemini-3.5-flash-lite'), true);
+    assert.equal(isVerifiedAnalysisModel('gemini-1.5-flash'), false);
+    assert.equal(isVerifiedAnalysisModel('unverified-custom-model'), false);
+    assert.equal(isVerifiedAnalysisModel('gemini-4-neon'), false);
+    assert.deepEqual(
+      resolveConfiguredAnalysisModels({
+        primaryModelEnv: 'unverified-model',
+        fallbackModelsEnv: 'gemini-1.5-flash,gemini-3.5-flash-lite,fake-model',
+      }),
+      ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+    );
+
+    // 11b. Exponential backoff timing progression
+    const d0 = computeBackoffDelayMs({ retryIndex: 0, baseDelayMs: 1000, jitterFactor: 0 });
+    const d1 = computeBackoffDelayMs({ retryIndex: 1, baseDelayMs: 1000, jitterFactor: 0 });
+    const d2 = computeBackoffDelayMs({ retryIndex: 2, baseDelayMs: 1000, jitterFactor: 0 });
+    assert.equal(d0, 1000);
+    assert.equal(d1, 2000);
+    assert.equal(d2, 4000);
+
+    // 11c. 503 HIGH DEMAND retries with backoff and falls back to verified alternative model
+    const calls: string[] = [];
+    const sleeps: number[] = [];
+    const resFallback = await callGeminiAnalysisWithRetry({
+      ai: {
+        models: {
+          generateContent: async ({ model }) => {
+            calls.push(model);
+            if (model === 'gemini-4-hydrogen') {
+              const err = new Error(
+                JSON.stringify({
+                  error: {
+                    code: 503,
+                    status: 'UNAVAILABLE',
+                    message: 'This model is currently experiencing high demand.',
+                  },
+                }),
+              );
+              throw err;
+            }
+            return { text: validAiJson };
+          },
+        },
+      },
+      symbol: 'XAUUSD',
+      timeframe: 'M15',
+      contextPayload: { test: true },
+      baseDelayMs: 100,
+      maxRetries: 3,
+      cooldownMap: new Map(),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      random: () => 0,
+    });
+    assert.deepEqual(calls, [
+      'gemini-4-hydrogen',
+      'gemini-4-hydrogen',
+      'gemini-3.5-flash-lite',
+    ]);
+    assert.equal(resFallback.modelUsed, 'gemini-3.5-flash-lite');
+    assert.deepEqual(sleeps, [100, 200]);
+
+    // 11d. Daily Quota Exceeded fails immediately without retrying or switching models
+    let quotaAttempts = 0;
+    await assert.rejects(
+      async () =>
+        callGeminiAnalysisWithRetry({
+          ai: {
+            models: {
+              generateContent: async () => {
+                quotaAttempts += 1;
+                throw new Error(
+                  JSON.stringify({
+                    error: {
+                      code: 429,
+                      status: 'RESOURCE_EXHAUSTED',
+                      message: 'You exceeded your current quota, please check your plan and billing details.',
+                    },
+                  }),
+                );
+              },
+            },
+          },
+          symbol: 'XAUUSD',
+          timeframe: 'M15',
+          contextPayload: {},
+          baseDelayMs: 50,
+          maxRetries: 3,
+          cooldownMap: new Map(),
+          sleep: async () => undefined,
+        }),
+      (err) => classifyAiError(err).code === 'QUOTA_EXCEEDED',
+    );
+    assert.equal(quotaAttempts, 1, 'Daily quota exceeded must NOT retry or burn quota');
+
+    // 11e. Rate limit (429) triggers per-model cooldown & respects maxRetries
+    const rateCooldownMap = new Map<string, number>();
+    let nowMs = 1_000_000;
+    let rateAttempts = 0;
+    await assert.rejects(
+      async () =>
+        callGeminiAnalysisWithRetry({
+          ai: {
+            models: {
+              generateContent: async () => {
+                rateAttempts += 1;
+                const err = new Error('429 Too Many Requests: Rate limit exceeded');
+                (err as { status?: number }).status = 429;
+                throw err;
+              },
+            },
+          },
+          symbol: 'BTCUSD',
+          timeframe: 'M5',
+          contextPayload: {},
+          models: ['gemini-4-hydrogen'],
+          baseDelayMs: 50,
+          maxRetries: 2,
+          cooldownMap: rateCooldownMap,
+          now: () => nowMs,
+          sleep: async (ms) => {
+            nowMs += ms;
+          },
+          random: () => 0,
+        }),
+      (err) => classifyAiError(err).code === 'RATE_LIMIT',
+    );
+    assert.equal(rateAttempts, 1, 'Second attempt skipped while model cooldown is active');
+    assert.ok((rateCooldownMap.get('gemini-4-hydrogen') ?? 0) > nowMs);
+
+    // 11f. Timeout stops at maxRetries and classifies as AI_BUSY
+    let timeoutAttempts = 0;
+    await assert.rejects(
+      async () =>
+        callGeminiAnalysisWithRetry({
+          ai: {
+            models: {
+              generateContent: () => new Promise(() => undefined), // hangs forever
+            },
+          },
+          symbol: 'XAUUSD',
+          timeframe: 'M15',
+          contextPayload: {},
+          models: ['gemini-4-hydrogen'],
+          attemptTimeoutMs: 15,
+          baseDelayMs: 5,
+          maxRetries: 2,
+          cooldownMap: new Map(),
+          sleep: async () => {
+            timeoutAttempts += 1;
+          },
+          random: () => 0,
+        }),
+      (err) => classifyAiError(err).code === 'AI_BUSY',
+    );
+    assert.equal(timeoutAttempts, 2, 'Timeout retries must stop strictly at maxRetries');
+
+    // 11g. Network error retries safely and classifies as NETWORK_ERROR
+    let netAttempts = 0;
+    await assert.rejects(
+      async () =>
+        callGeminiAnalysisWithRetry({
+          ai: {
+            models: {
+              generateContent: async () => {
+                netAttempts += 1;
+                const err = new Error('fetch failed: ECONNRESET');
+                (err as { code?: string }).code = 'ECONNRESET';
+                throw err;
+              },
+            },
+          },
+          symbol: 'XAUUSD',
+          timeframe: 'M15',
+          contextPayload: {},
+          models: ['gemini-4-hydrogen'],
+          baseDelayMs: 5,
+          maxRetries: 2,
+          cooldownMap: new Map(),
+          sleep: async () => undefined,
+          random: () => 0,
+        }),
+      (err) => classifyAiError(err).code === 'NETWORK_ERROR',
+    );
+    assert.equal(netAttempts, 3, 'Network error retries 1 initial + 2 retries = 3 attempts max');
+
+    // 11h. Empty/malformed JSON narrative throws validation error instead of returning fake output
+    assert.throws(() => validateParsedAiNarrative(''), /EMPTY_AI_RESPONSE/);
+    assert.throws(() => validateParsedAiNarrative('{bad json'), /MALFORMED_AI_JSON/);
   }
 
   console.log('ALL ANALYSIS REPLACEMENT, CONCURRENCY & RELIABILITY TESTS PASSED!');
